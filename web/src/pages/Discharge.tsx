@@ -1,0 +1,18 @@
+import { useState } from 'react';
+import { LuDoorOpen, LuCircleCheck, LuCircleAlert } from 'react-icons/lu';
+import { useApi, useAuth } from '../lib/hooks';
+import { post, patch, fmtD } from '../lib/api';
+import { Badge, Btn, Card, Empty, FormModal, Loading, PageHead, Progress, useAction } from '../ui';
+
+const LBL: Record<string, string> = { clinical_clearance: 'Clinical clearance', med_reconciliation: 'Medication reconciliation', billing_clearance: 'Billing clearance', documentation: 'Discharge documentation', follow_up: 'Follow-up booked' };
+export function Discharge() {
+  const { can, go } = useAuth(), { data: d, error, loading, reload } = useApi<any>('/api/discharge', { poll: 30000 }), a = useAction(reload), [fu, setFu] = useState<any>(null);
+  return <><PageHead title="Smart Discharge Orchestrator" sub="Every dependency in one view · blockers are explicit · the bed is released for cleaning on completion" />
+    <Loading loading={loading && !d} error={error}>{d && (d.items.length === 0 ? <Card><Empty text="No discharges pending or due in the next 24h" /></Card> : <div className="grid g2">{d.items.map((x: any) => { const ready = x.progress === 5; return <Card key={x.admission_id} tilt={false}>
+      <div className="row between"><div><b style={{ cursor: 'pointer' }} onClick={() => can('patients:read') && go('patient/' + x.patient_id)}>{x.name}</b> <span className="mono mute">{x.mrn}</span><div className="mute" style={{ fontSize: 12 }}>{x.ward} · {x.bed} · {x.reason} · LOS {x.los_days}d</div></div><Badge tone={x.status === 'pending_discharge' ? 'ok' : 'info'}>{x.status === 'pending_discharge' ? 'discharging' : 'due soon'}</Badge></div>
+      <div style={{ margin: '10px 0' }}><div className="row between mute" style={{ fontSize: 12 }}><span>{x.progress}/5 steps</span><span>expected {fmtD(x.expected_discharge)}</span></div><Progress pct={(x.progress / 5) * 100} /></div>
+      <div className="stack">{x.steps.map((s: any) => <div key={s.key} className="row between" style={{ gap: 8 }}><div className="row gap8">{s.done ? <LuCircleCheck color="#34d399" /> : s.blocker ? <LuCircleAlert color="#fbbf24" /> : <span style={{ width: 16 }} />}<div><div style={{ fontSize: 13.5 }}>{LBL[s.key]}</div>{!s.done && s.blocker && <div style={{ fontSize: 11.5, color: 'var(--warn)' }}>{s.blocker}</div>}</div></div>
+        <input type="checkbox" checked={s.done} aria-label={LBL[s.key]} disabled={a.busy === x.admission_id + s.key} onChange={(e) => { if (s.key === 'follow_up' && e.target.checked && s.blocker) return setFu({ x }); a.run(x.admission_id + s.key, () => patch(`/api/discharge/${x.admission_id}/step`, { step: s.key, done: e.target.checked }), 'Step updated'); }} /></div>)}</div>
+      <div className="row gap8" style={{ marginTop: 12 }}>{x.status === 'active' && <Btn size="sm" onClick={() => a.run('s' + x.admission_id, () => post(`/api/discharge/${x.admission_id}/start`), 'Discharge started')}>Start discharge</Btn>}<Btn variant="primary" size="sm" disabled={!ready} busy={a.busy === 'c' + x.admission_id} onClick={() => a.run('c' + x.admission_id, () => post(`/api/discharge/${x.admission_id}/complete`), 'Discharged · bed sent for cleaning')}><LuDoorOpen /> Complete discharge</Btn></div></Card>; })}</div>)}</Loading>
+    {fu && <FormModal title="Book follow-up" intro="Pick a follow-up date; the orchestrator books the appointment." fields={[{ name: 'date', label: 'Follow-up date', type: 'date', required: true }]} onSubmit={async (v) => { await patch(`/api/discharge/${fu.x.admission_id}/step`, { step: 'follow_up', done: true, follow_up_date: v.date }); reload(); }} onClose={() => setFu(null)} submit="Book" />}</>;
+}

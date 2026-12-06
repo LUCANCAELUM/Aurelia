@@ -1,0 +1,16 @@
+# Demo stack (single container + volume). Not tested in the authoring sandbox.
+# For production: set SEED_DEMO=false, provide DATA_ENCRYPTION_KEY from a secret store, run behind TLS.
+services:
+  aurelia:
+    build: .
+    ports: ["8080:8080"]
+    environment:
+      NODE_ENV: production
+      SEED_DEMO: "true"                 # demo accounts + synthetic data; set "false" for real use
+      DATA_ENCRYPTION_KEY: ${DATA_ENCRYPTION_KEY:?generate with: openssl rand -base64 32}
+      COOKIE_SECURE: "false"            # set "true" once served over HTTPS
+      TRUST_PROXY: "false"
+    volumes: ["aurelia-data:/data"]
+    restart: unless-stopped
+volumes:
+  aurelia-data:

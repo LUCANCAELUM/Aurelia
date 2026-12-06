@@ -1,0 +1,28 @@
+import { useState } from 'react';
+import { LuHeartPulse, LuCalendarPlus } from 'react-icons/lu';
+import { useApi, useAuth } from '../lib/hooks';
+import { get, post, put, fmtD, fmtDT, money2 } from '../lib/api';
+import { Badge, Btn, Card, Empty, Kpi, Loading, Modal, PageHead, Table, statusTone, useAction } from '../ui';
+
+export function Portal() {
+  const { user } = useAuth(), { data: d, error, loading, reload } = useApi<any>('/api/portal/me'), a = useAction(reload), [book, setBook] = useState(false);
+  return <><PageHead title={`Welcome, ${user.name.split(' ')[0]}`} sub="Your personal health portal · you can see who has accessed your record">{<Btn variant="primary" onClick={() => setBook(true)}><LuCalendarPlus /> Book appointment</Btn>}</PageHead>
+    <Loading loading={loading && !d} error={error}>{d && <>
+      <div className="grid g4" style={{ marginBottom: 14 }}><Kpi label="Upcoming appointments" value={d.appointments.filter((x: any) => x.status === 'scheduled' && x.starts_at > new Date().toISOString()).length} icon={<LuHeartPulse />} /><Kpi label="Current medicines" value={d.medications.length} color="#8b5cf6" /><Kpi label="Recent results" value={d.labs.length} color="#34d399" /><Kpi label="Balance due" value={d.balance} format={(n) => money2(n)} color={d.balance > 0 ? '#fbbf24' : '#34d399'} /></div>
+      <div className="grid g2">
+        <Card title="Appointments" tilt={false}><Table rows={d.appointments.slice(0, 8)} empty="None" cols={[{ key: 's', head: 'When', render: (r: any) => fmtDT(r.starts_at) }, { key: 'doctor', head: 'Doctor' }, { key: 'department', head: 'Dept' }, { key: 'status', head: 'Status', render: (r: any) => <Badge tone={statusTone(r.status)}>{r.status}</Badge> }]} /></Card>
+        <Card title="Medicines">{d.medications.length ? d.medications.map((m: any, i: number) => <div key={i} className="row between" style={{ padding: '3px 0' }}><b>{m.name}</b><span className="mute">{m.dose} · {m.frequency}</span></div>) : <Empty />}</Card>
+        <Card title="Test results (verified)">{d.labs.length ? d.labs.map((l: any, i: number) => <div key={i} className="row between" style={{ padding: '3px 0' }}><span>{l.test_name}</span><span>{l.value} {l.unit} {l.flag !== 'N' && <Badge tone="warn">outside range</Badge>}</span></div>) : <Empty />}<div className="mute" style={{ fontSize: 11.5, marginTop: 8 }}>Please discuss results with your clinician; this page is not medical advice.</div></Card>
+        <Card title="Allergies & conditions">{d.allergies.map((x: any) => <Badge key={x.id} tone="crit">{x.substance}</Badge>)}<div style={{ marginTop: 8 }}>{d.conditions.map((c: any) => c.name).join(', ') || '—'}</div></Card>
+        <Card title="Invoices"><Table rows={d.invoices} empty="No invoices" cols={[{ key: 'number', head: 'No.' }, { key: 'issued_at', head: 'Date', render: (r: any) => fmtD(r.issued_at) }, { key: 'total', head: 'Total', render: (r: any) => money2(r.total) }, { key: 'status', head: 'Status', render: (r: any) => <Badge tone={statusTone(r.status)}>{r.status}</Badge> }]} /></Card>
+        <Card title="Your privacy choices">{d.consents.map((c: any) => <div key={c.type} className="row between" style={{ padding: '5px 0' }}><span style={{ textTransform: 'capitalize' }}>{c.type.replace('_', ' ')}</span><input type="checkbox" checked={!!c.granted} disabled={c.type === 'treatment'} aria-label={c.type} onChange={(e) => a.run('c' + c.type, () => put('/api/portal/consents', { type: c.type, granted: e.target.checked }), 'Preference saved')} /></div>)}</Card></div>
+      <Card title="Who has accessed my record" style={{ marginTop: 14 }}><Table rows={d.accessLog} empty="No access recorded" cols={[{ key: 'ts', head: 'When', render: (r: any) => fmtDT(r.ts) }, { key: 'role', head: 'Role' }, { key: 'action', head: 'Action', render: (r: any) => <span className="mono">{r.action}</span> }]} /></Card></>}</Loading>
+    {book && d && <Book docs={d.departments} onClose={() => setBook(false)} onDone={reload} />}</>;
+}
+function Book({ onClose, onDone }: any) {
+  const docs = useApi<any>('/api/appointments/doctors'), [staff, setStaff] = useState(0), [date, setDate] = useState(new Date(Date.now() + 86400000).toISOString().slice(0, 10)), av = useApi<any>(staff ? `/api/appointments/availability?staff_id=${staff}&date=${date}` : null), [slot, setSlot] = useState(''), [reason, setReason] = useState('Consultation'), [err, setErr] = useState(''), [busy, setBusy] = useState(false);
+  const go = async () => { setBusy(true); setErr(''); try { await post('/api/portal/appointments', { staff_id: staff, starts_at: `${date}T${slot}:00.000Z`, reason }); onDone(); onClose(); } catch (e: any) { setErr(e.message); } finally { setBusy(false); } };
+  return <Modal title="Book an appointment" onClose={onClose}><div className="stack"><label className="lbl">Doctor</label><select value={staff} onChange={(e) => { setStaff(Number(e.target.value)); setSlot(''); }} aria-label="Doctor"><option value={0}>Select…</option>{(docs.data?.doctors ?? []).map((x: any) => <option key={x.id} value={x.id}>{x.name} · {x.department}</option>)}</select><label className="lbl">Date</label><input type="date" value={date} min={new Date().toISOString().slice(0, 10)} onChange={(e) => { setDate(e.target.value); setSlot(''); }} /><label className="lbl">Reason</label><input value={reason} onChange={(e) => setReason(e.target.value)} />
+    <div className="row wrap gap4">{(av.data?.slots ?? []).map((s: string) => <button key={s} className={`chip ${slot === s ? 'on' : ''}`} onClick={() => setSlot(s)}>{s}</button>)}</div>{err && <div className="err">{err}</div>}<Btn variant="primary" disabled={!slot} busy={busy} onClick={go}>Confirm booking</Btn></div></Modal>;
+}
+void get;
