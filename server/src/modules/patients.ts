@@ -9,7 +9,7 @@ import { mrnFor, news2, ageFrom } from '../knowledge.ts';
 
 const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'YYYY-MM-DD');
 const patientSchema = z.object({
-  first_name: z.string().trim().min(1).max(60), last_name: z.string().trim().min(1).max(60), dob: date.refine((d) => new Date(d) <= new Date(), 'cannot be in the future'),
+  first_name: z.string().trim().min(1).max(60), last_name: z.string().trim().min(1).max(60), dob: date.refine((d) => Number.isFinite(Date.parse(d)) && new Date(d) <= new Date(), 'must be a valid past date'),
   sex: z.enum(['F', 'M', 'X']), phone: z.string().max(30).optional(), email: z.string().email().max(120).optional().or(z.literal('')), address: z.string().max(200).optional(),
   blood_group: z.enum(['O+', 'O-', 'A+', 'A-', 'B+', 'B-', 'AB+', 'AB-']).optional(), language: z.string().max(40).optional(), national_id: z.string().max(40).optional(), force: z.boolean().optional(),
 });
@@ -117,7 +117,7 @@ GET('/api/patients/:id/timeline', 'patients:read', (c) => {
     if (a.discharged_at) ev.push({ ts: a.discharged_at, phase: 'discharge', kind: 'discharge', title: 'Discharged' });
   }
   for (const t of all('SELECT * FROM transfers WHERE patient_id=?', id)) ev.push({ ts: t.at, phase: 'admission', kind: 'transfer', title: 'Bed transfer', detail: t.reason });
-  for (const n of all('SELECT * FROM notes WHERE patient_id=?', id)) ev.push({ ts: n.created_at, phase: 'treatment', kind: 'note', title: `${n.kind[0].toUpperCase() + n.kind.slice(1)} note`, detail: `${n.author}${n.signed ? ' · signed' : ' · unsigned'}` });
+  for (const n of all('SELECT * FROM notes WHERE patient_id=?', id)) ev.push({ ts: n.created_at, phase: 'treatment', kind: 'note', title: `${n.kind ? n.kind[0].toUpperCase() + n.kind.slice(1) : 'Clinical'} note`, detail: `${n.author}${n.signed ? ' · signed' : ' · unsigned'}` });
   for (const l of all('SELECT * FROM lab_orders WHERE patient_id=?', id)) { ev.push({ ts: l.ordered_at, phase: 'treatment', kind: 'lab', title: `Lab ordered · ${l.test_name}` }); if (l.resulted_at) ev.push({ ts: l.resulted_at, phase: 'treatment', kind: 'lab', title: `Result · ${l.test_name} ${l.value} ${l.unit}`, detail: l.flag, severity: l.flag === 'LL' || l.flag === 'HH' ? 'critical' : l.flag !== 'N' ? 'abnormal' : undefined }); }
   for (const i of all('SELECT * FROM imaging_orders WHERE patient_id=?', id)) { ev.push({ ts: i.requested_at, phase: 'treatment', kind: 'imaging', title: `${i.modality} ${i.body_part} requested` }); if (i.reported_at) ev.push({ ts: i.reported_at, phase: 'treatment', kind: 'imaging', title: `${i.modality} ${i.body_part} reported`, severity: i.critical ? 'critical' : undefined }); }
   for (const r of all('SELECT p.*, d.name drug FROM prescriptions p JOIN drugs d ON d.id=p.drug_id WHERE p.patient_id=?', id)) ev.push({ ts: r.dispensed_at || r.created_at, phase: 'treatment', kind: 'medication', title: `${r.status === 'dispensed' ? 'Dispensed' : 'Prescribed'} · ${r.drug}`, detail: r.dose });
@@ -188,6 +188,13 @@ GET('/api/patients/:id/fhir', 'emr:read', (c) => {
   for (const r of all('SELECT p.*, d.name drug FROM prescriptions p JOIN drugs d ON d.id=p.drug_id WHERE p.patient_id=? AND p.status<>?', id, 'cancelled')) E.push({ resourceType: 'MedicationRequest', id: `m${r.id}`, status: r.status === 'dispensed' ? 'completed' : 'active', intent: 'order', medicationCodeableConcept: { text: r.drug }, subject: { reference: ref }, authoredOn: r.created_at, dosageInstruction: [{ text: `${r.dose} ${r.frequency ?? ''}` }] });
   for (const a of all('SELECT * FROM admissions WHERE patient_id=?', id)) E.push({ resourceType: 'Encounter', id: `e${a.id}`, status: a.status === 'discharged' ? 'finished' : 'in-progress', class: { code: 'IMP' }, subject: { reference: ref }, period: { start: a.admitted_at, end: a.discharged_at ?? undefined }, reasonCode: [{ text: a.reason }] });
   return { resourceType: 'Bundle', type: 'collection', timestamp: now(), meta: { tag: [{ code: 'SYNTHETIC', display: 'Synthetic demonstration data; FHIR R4-shaped, not profile-validated' }] }, entry: E.map((resource) => ({ resource })) };
+});
+
+POST('/api/patients/:id/break-glass', 'emr:read', (c) => {
+  const id = int(c.params.id); patientOr404(id);
+  const b = c.parse(z.object({ code: z.enum(['emergency_life_threat', 'unconscious_patient', 'stat_consultation', 'statutory_audit']), note: z.string().trim().max(200).optional() }));
+  audit(c.actor(), 'phi.break_glass', 'patient', id, 'ok', `reason_code=${b.code}`);
+  return { ok: true, logged_at: now(), reason_code: b.code };
 });
 
 // ---------- Patient portal (role: patient) ----------

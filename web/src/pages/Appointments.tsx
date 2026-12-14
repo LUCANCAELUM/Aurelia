@@ -1,22 +1,49 @@
 import { useState } from 'react';
-import { LuCalendarPlus, LuBell } from 'react-icons/lu';
+import { LuCalendarPlus, LuBell, LuActivity } from 'react-icons/lu';
 import { useApi, useAuth } from '../lib/hooks';
-import { get, post, fmtDT } from '../lib/api';
+import { post, fmtDT } from '../lib/api';
 import { Badge, Btn, Card, Empty, FormModal, Modal, Kpi, Loading, PageHead, Table, Tabs, statusTone, useAction } from '../ui';
 import { usePatientOptions } from './shared';
 
 const today = () => new Date().toISOString().slice(0, 10);
 export function Appointments() {
-  const { can, go } = useAuth(), [date, setDate] = useState(today()), [dep, setDep] = useState(''), [tab, setTab] = useState('day'), [m, setM] = useState<any>(null);
-  const { data: d, error, loading, reload } = useApi<any>(`/api/appointments?date=${date}&department=${encodeURIComponent(dep)}`, { poll: 30000 }), docs = useApi<any>('/api/appointments/doctors'), pts = usePatientOptions(), a = useAction(reload);
+  const { can, go } = useAuth(), [date, setDate] = useState(today()), [dep, setDep] = useState(''), [tab, setTab] = useState('day'), [stageFilter, setStageFilter] = useState(''), [m, setM] = useState<any>(null);
+  const { data: d, error, loading, reload } = useApi<any>(`/api/appointments?date=${date}&department=${encodeURIComponent(dep)}`, { poll: 30000 });
+  const q = useApi<any>(tab === 'queue' ? `/api/queue?department=${encodeURIComponent(dep)}&stage=${encodeURIComponent(stageFilter)}` : null, { poll: 15000 });
+  const docs = useApi<any>('/api/appointments/doctors'), pts = usePatientOptions(), a = useAction(() => { reload(); q.reload(); });
   const w = can('appt:write');
-  return <><PageHead title="Appointments & Scheduling" sub="Conflict-free booking · waiting list · reminders">{w && <><Btn onClick={() => setM({ t: 'wait' })}>Add to waiting list</Btn><Btn variant="primary" onClick={() => setM({ t: 'book' })}><LuCalendarPlus /> Book</Btn></>}</PageHead>
+
+  return <><PageHead title="Appointments & Patient Queue" sub="Live patient movement tracking · conflict-free booking · waiting list · reminders">{w && <><Btn onClick={() => setM({ t: 'wait' })}>Add to waiting list</Btn><Btn variant="primary" onClick={() => setM({ t: 'book' })}><LuCalendarPlus /> Book</Btn></>}</PageHead>
     <div className="row wrap" style={{ marginBottom: 12 }}><input type="date" value={date} onChange={(e) => setDate(e.target.value)} style={{ width: 'auto' }} aria-label="Date" /><select value={dep} onChange={(e) => setDep(e.target.value)} style={{ width: 'auto' }} aria-label="Department"><option value="">All departments</option>{(d?.departments ?? []).map((x: string) => <option key={x}>{x}</option>)}</select></div>
     <Loading loading={loading && !d} error={error}>{d && <>
-      <div className="grid g4" style={{ marginBottom: 14 }}><Kpi label="Booked" value={d.appointments.length} /><Kpi label="Checked in" value={d.appointments.filter((x: any) => x.status === 'checked_in').length} color="#34d399" /><Kpi label="Completed" value={d.appointments.filter((x: any) => x.status === 'completed').length} color="#8b5cf6" /><Kpi label="Waiting list" value={d.waiting_list.length} color="#fbbf24" /></div>
-      <Tabs value={tab} onChange={setTab} tabs={[{ id: 'day', label: 'Schedule' }, { id: 'wait', label: `Waiting list (${d.waiting_list.length})` }, { id: 'rem', label: 'Reminders' }]} />
-      {tab === 'day' && <Card tilt={false}><Table rows={d.appointments} empty="No appointments on this day" cols={[{ key: 't', head: 'Time', render: (r: any) => r.starts_at.slice(11, 16) }, { key: 'patient', head: 'Patient', render: (r: any) => <a style={{ cursor: 'pointer' }} onClick={() => can('patients:read') && go('patient/' + r.patient_id)}>{r.patient}</a> }, { key: 'doctor', head: 'Doctor' }, { key: 'department', head: 'Dept' }, { key: 'reason', head: 'Reason' }, { key: 'status', head: 'Status', render: (r: any) => <Badge tone={statusTone(r.status)}>{r.status.replace('_', ' ')}</Badge> },
+      <div className="grid g4" style={{ marginBottom: 14 }}><Kpi label="Booked" value={d.appointments.length} /><Kpi label="Checked in" value={d.appointments.filter((x: any) => x.status === 'checked_in').length} /><Kpi label="Completed" value={d.appointments.filter((x: any) => x.status === 'completed').length} /><Kpi label="Waiting list" value={d.waiting_list.length} /></div>
+      <Tabs value={tab} onChange={setTab} tabs={[{ id: 'day', label: 'Schedule' }, { id: 'queue', label: 'Patient Queue & Movement' }, { id: 'wait', label: `Waiting list (${d.waiting_list.length})` }, { id: 'rem', label: 'Reminders' }]} />
+      {tab === 'day' && <Card tilt={false}><Table rows={d.appointments} empty="No appointments on this day" cols={[{ key: 't', head: 'Time', render: (r: any) => <span className="mono">{r.starts_at.slice(11, 16)}</span> }, { key: 'patient', head: 'Patient', render: (r: any) => <a style={{ cursor: 'pointer' }} onClick={() => can('patients:read') && go('patient/' + r.patient_id)}>{r.patient}</a> }, { key: 'doctor', head: 'Doctor' }, { key: 'department', head: 'Dept' }, { key: 'reason', head: 'Reason' }, { key: 'status', head: 'Status', render: (r: any) => <Badge tone={statusTone(r.status)}>{r.status.replace('_', ' ')}</Badge> },
         { key: 'a', head: '', render: (r: any) => w && <div className="row gap4">{r.status === 'scheduled' && <><Btn size="sm" onClick={() => a.run('ci' + r.id, () => post(`/api/appointments/${r.id}/checkin`), 'Checked in')}>Check in</Btn><Btn size="sm" onClick={() => setM({ t: 'resched', r })}>Reschedule</Btn><Btn size="sm" variant="danger" onClick={() => a.run('x' + r.id, () => post(`/api/appointments/${r.id}/cancel`), 'Cancelled')}>Cancel</Btn></>}{r.status === 'checked_in' && <Btn size="sm" variant="primary" onClick={() => a.run('c' + r.id, () => post(`/api/appointments/${r.id}/complete`), 'Completed')}>Complete</Btn>}</div> }]} /></Card>}
+      {tab === 'queue' && <div className="col">
+        <Loading loading={q.loading && !q.data} error={q.error}>{q.data && <>
+          <div className="q-stages">
+            {q.data.stages.map((s: any) => (
+              <button key={s.id} type="button" className={`q-stage ${stageFilter === s.id ? 'on' : ''}`} onClick={() => setStageFilter(stageFilter === s.id ? '' : s.id)}>
+                <div className="n">{s.count}</div>
+                <div className="l">{s.label}</div>
+              </button>
+            ))}
+          </div>
+          <Card title={<><LuActivity /> Active Patient Movement</>} right={<span className="mute" style={{ fontSize: 12 }}>{stageFilter ? `Filtered: ${stageFilter} · ` : ''}{q.data.total} active entries</span>} tilt={false}>
+            <Table rows={q.data.items} empty="No patients currently in this queue stage" cols={[
+              { key: 'mrn', head: 'MRN', render: (r: any) => <span className="mono">{r.mrn}</span> },
+              { key: 'patient', head: 'Patient', render: (r: any) => <a style={{ cursor: 'pointer' }} onClick={() => can('patients:read') && go('patient/' + r.patient_id)}>{r.patient}</a> },
+              { key: 'stage', head: 'Stage', render: (r: any) => <Badge tone="info">{r.stage}</Badge> },
+              { key: 'department', head: 'Unit' },
+              { key: 'detail', head: 'Activity' },
+              { key: 'status', head: 'Status', render: (r: any) => <Badge tone={statusTone(r.status)}>{r.status.replace('_', ' ')}</Badge> },
+              { key: 'wait_min', head: 'Wait', align: 'right', render: (r: any) => <span className="mono">{r.wait_min} min</span> },
+              { key: 'act', head: '', render: (r: any) => <Btn size="sm" onClick={() => go(r.route)}>Open</Btn> },
+            ]} />
+          </Card>
+        </>}</Loading>
+      </div>}
       {tab === 'wait' && <Card tilt={false}>{d.waiting_list.length === 0 ? <Empty text="Waiting list is empty" /> : <Table rows={d.waiting_list} cols={[{ key: 'patient', head: 'Patient' }, { key: 'department', head: 'Dept' }, { key: 'priority', head: 'Priority', render: (r: any) => <Badge tone={r.priority === 'urgent' ? 'warn' : 'mute'}>{r.priority}</Badge> }, { key: 'note', head: 'Note' }, { key: 'a', head: '', render: (r: any) => w && <Btn size="sm" variant="primary" onClick={() => setM({ t: 'promote', r })}>Book slot</Btn> }]} />}</Card>}
       {tab === 'rem' && <Card title="Reminder queue" icon={<LuBell />} right={w && <Btn size="sm" onClick={() => a.run('rem', () => post('/api/appointments/reminders/run'), (r) => `${r.sent ?? 0} reminder(s) processed (simulated channel)`)}>Run queue now</Btn>} tilt={false}><div className="mute" style={{ fontSize: 12, marginBottom: 8 }}>SMS/email delivery is simulated in this build — no messages leave the system.</div><Table rows={d.reminders} empty="No reminders" cols={[{ key: 'patient', head: 'Patient' }, { key: 'starts_at', head: 'Appointment', render: (r: any) => fmtDT(r.starts_at) }, { key: 'channel', head: 'Channel' }, { key: 'status', head: 'Status', render: (r: any) => <Badge tone={statusTone(r.status)}>{r.status}</Badge> }]} /></Card>}</>}</Loading>
     {m && (m.t === 'book' || m.t === 'resched' || m.t === 'promote') && <Slot m={m} docs={docs.data?.doctors ?? []} pts={pts} onClose={() => setM(null)} onDone={reload} />}

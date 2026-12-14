@@ -190,7 +190,9 @@ PATCH('/api/discharge/:id/step', [...DISCHARGE_PERMS] as any, (c) => {
       const v = dischargeView({ ...a, name: '', mrn: '' }).steps.find((s) => s.key === b.step)!;
       if (b.step === 'follow_up') {
         if (!v.blocker) {} else if (b.follow_up_date) {
-          const doc = get<any>("SELECT id, department FROM staff WHERE role='Doctor' AND department IN (?,'Outpatient') ORDER BY department=? DESC LIMIT 1", a.department, a.department);
+          const doc = get<any>("SELECT id, department FROM staff WHERE role='Doctor' AND department IN (?,'Outpatient') ORDER BY department=? DESC LIMIT 1", a.department, a.department)
+            ?? get<any>("SELECT id, department FROM staff WHERE role='Doctor' LIMIT 1");
+          if (!doc) throw new HttpError(409, 'no_doctor_available', 'No doctor available to book follow-up');
           insert('appointments', { patient_id: a.patient_id, staff_id: doc.id, department: doc.department, starts_at: `${b.follow_up_date}T10:00:00.000Z`, status: 'scheduled', reason: 'Post-discharge follow-up', created_at: now() });
         } else throw new HttpError(409, 'blocked', v.blocker);
       } else if (b.step === 'med_reconciliation') run("UPDATE prescriptions SET reconciled=1 WHERE patient_id=? AND status<>'cancelled'", a.patient_id);
@@ -240,12 +242,65 @@ POST('/api/handover', 'handover:rw', (c) => {
   const id = insert('handovers', { ward_id: b.ward_id, author: c.user!.name, shift: b.shift, created_at: now(), summary: b.summary, payload: JSON.stringify(live.patients.map((p: any) => ({ patient_id: p.patient_id, status: p.status, news2: p.news2, concern: b.notes[String(p.patient_id)] || '', tasks: p.tasks.length }))) });
   audit(c.actor(), 'handover.create', 'ward', b.ward_id, 'ok', `handover=${id}`); return { id };
 });
-POST('/api/handover/:id/acknowledge', 'handover:rw', (c) => { update('handovers', int(c.params.id), { acknowledged_by: c.user!.name }); audit(c.actor(), 'handover.ack', 'handover', c.params.id); return { ok: true }; });
+POST('/api/handover/:id/acknowledge', 'handover:rw', (c) => {
+  const id = int(c.params.id); if (!get('SELECT 1 FROM handovers WHERE id=?', id)) throw new HttpError(404, 'not_found');
+  update('handovers', id, { acknowledged_by: c.user!.name }); audit(c.actor(), 'handover.ack', 'handover', id); return { ok: true };
+});
 GET('/api/tasks', 'handover:rw', (c) => ({ tasks: all("SELECT t.*, p.first_name||' '||p.last_name patient FROM tasks t LEFT JOIN patients p ON p.id=t.patient_id WHERE t.done=0 AND (?=0 OR t.ward_id=?) ORDER BY t.priority='high' DESC, t.due_at LIMIT 100", Number(c.query.ward_id || 0), Number(c.query.ward_id || 0)) }));
 POST('/api/tasks', 'handover:rw', (c) => {
   const b = c.parse(z.object({ patient_id: z.number().int().optional(), text: z.string().trim().min(3).max(300), due_at: z.string().optional(), priority: z.enum(['normal', 'high']).default('normal') }));
   const adm = b.patient_id ? currentAdmission(b.patient_id) : null;
   return { id: insert('tasks', { ...b, ward_id: adm?.ward_id ?? null, created_by: c.user!.name }) };
 });
-POST('/api/tasks/:id/done', 'handover:rw', (c) => { update('tasks', int(c.params.id), { done: 1 }); audit(c.actor(), 'task.done', 'task', c.params.id); return { ok: true }; });
+POST('/api/tasks/:id/done', 'handover:rw', (c) => {
+  const id = int(c.params.id); if (!get('SELECT 1 FROM tasks WHERE id=?', id)) throw new HttpError(404, 'not_found');
+  update('tasks', id, { done: 1 }); audit(c.actor(), 'task.done', 'task', id); return { ok: true };
+});
+
+// ======================= Live Patient Queue & Movement =======================
+GET('/api/queue', ['appt:read', 'ed:read', 'patients:read', 'dashboard:view'] as any, (c) => {
+  const today = now().slice(0, 10);
+  const dept = (c.query.department || '').trim();
+  const stageFilter = (c.query.stage || '').trim();
+  const items: { id: string; patient_id: number; patient: string; mrn: string; stage: string; department: string; detail: string; status: string; wait_min: number; route: string }[] = [];
+
+  for (const e of all(`SELECT v.id, v.patient_id, v.status, v.complaint, v.arrived_at, v.esi, p.first_name||' '||p.last_name patient, p.mrn
+      FROM ed_visits v JOIN patients p ON p.id=v.patient_id WHERE v.status NOT IN ('discharged','admitted')`)) {
+    const stage = ['waiting', 'triaged'].includes(e.status) ? 'triage' : e.status === 'in_treatment' ? 'consultation' : 'billing';
+    items.push({ id: `ed-${e.id}`, patient_id: e.patient_id, patient: e.patient, mrn: e.mrn, stage, department: 'Emergency', detail: `${e.complaint}${e.esi ? ` · ESI ${e.esi}` : ''}`, status: e.status, wait_min: minutesSince(e.arrived_at), route: 'emergency' });
+  }
+  for (const a of all(`SELECT a.id, a.patient_id, a.department, a.starts_at, a.status, a.reason, s.name doctor, p.first_name||' '||p.last_name patient, p.mrn
+      FROM appointments a JOIN patients p ON p.id=a.patient_id JOIN staff s ON s.id=a.staff_id
+      WHERE substr(a.starts_at,1,10)=? AND a.status IN ('scheduled','checked_in')`, today)) {
+    const stage = a.status === 'checked_in' ? 'consultation' : 'waiting';
+    items.push({ id: `appt-${a.id}`, patient_id: a.patient_id, patient: a.patient, mrn: a.mrn, stage, department: a.department, detail: `${a.reason} · ${a.doctor}`, status: a.status, wait_min: Math.max(0, minutesSince(a.starts_at)), route: 'appointments' });
+  }
+  for (const l of all(`SELECT l.id, l.patient_id, l.test_name, l.priority, l.status, l.ordered_at, p.first_name||' '||p.last_name patient, p.mrn
+      FROM lab_orders l JOIN patients p ON p.id=l.patient_id WHERE l.status IN ('ordered','collected','received','analysed') ORDER BY l.ordered_at DESC LIMIT 30`)) {
+    items.push({ id: `lab-${l.id}`, patient_id: l.patient_id, patient: l.patient, mrn: l.mrn, stage: 'diagnostics', department: 'Laboratory', detail: `${l.test_name} (${l.priority})`, status: l.status, wait_min: minutesSince(l.ordered_at), route: 'lab' });
+  }
+  for (const im of all(`SELECT i.id, i.patient_id, i.modality, i.body_part, i.status, i.requested_at, p.first_name||' '||p.last_name patient, p.mrn
+      FROM imaging_orders i JOIN patients p ON p.id=i.patient_id WHERE i.status IN ('requested','scheduled','in_progress') ORDER BY i.requested_at DESC LIMIT 20`)) {
+    items.push({ id: `rad-${im.id}`, patient_id: im.patient_id, patient: im.patient, mrn: im.mrn, stage: 'diagnostics', department: 'Radiology', detail: `${im.modality} ${im.body_part}`, status: im.status, wait_min: minutesSince(im.requested_at), route: 'radiology' });
+  }
+  for (const rx of all(`SELECT rx.id, rx.patient_id, d.name drug, rx.dose, rx.status, rx.created_at, p.first_name||' '||p.last_name patient, p.mrn
+      FROM prescriptions rx JOIN drugs d ON d.id=rx.drug_id JOIN patients p ON p.id=rx.patient_id WHERE rx.status IN ('pending','verified') ORDER BY rx.created_at DESC LIMIT 25`)) {
+    items.push({ id: `rx-${rx.id}`, patient_id: rx.patient_id, patient: rx.patient, mrn: rx.mrn, stage: 'pharmacy', department: 'Pharmacy', detail: `${rx.drug} ${rx.dose}`, status: rx.status, wait_min: minutesSince(rx.created_at), route: 'pharmacy' });
+  }
+  for (const inv of all(`SELECT i.id, i.patient_id, i.number, i.department, i.total, i.paid, i.status, i.issued_at, p.first_name||' '||p.last_name patient, p.mrn
+      FROM invoices i JOIN patients p ON p.id=i.patient_id WHERE i.status IN ('issued','partial','overdue') ORDER BY i.issued_at DESC LIMIT 25`)) {
+    items.push({ id: `inv-${inv.id}`, patient_id: inv.patient_id, patient: inv.patient, mrn: inv.mrn, stage: 'billing', department: inv.department || 'Billing', detail: `${inv.number} · Bal ${(inv.total - inv.paid).toFixed(2)}`, status: inv.status, wait_min: minutesSince(inv.issued_at), route: 'finance' });
+  }
+
+  const filtered = items.filter((x) => (!dept || x.department === dept) && (!stageFilter || x.stage === stageFilter));
+  const stages = [
+    { id: 'waiting', label: 'Checked-In / Waiting', count: items.filter((x) => x.stage === 'waiting').length },
+    { id: 'triage', label: 'Triage / ED Queue', count: items.filter((x) => x.stage === 'triage').length },
+    { id: 'consultation', label: 'Consultation / Active', count: items.filter((x) => x.stage === 'consultation').length },
+    { id: 'diagnostics', label: 'Lab & Radiology', count: items.filter((x) => x.stage === 'diagnostics').length },
+    { id: 'pharmacy', label: 'Pharmacy Dispense', count: items.filter((x) => x.stage === 'pharmacy').length },
+    { id: 'billing', label: 'Billing & Discharge', count: items.filter((x) => x.stage === 'billing').length },
+  ];
+  return { stages, items: filtered.slice(0, 120), total: filtered.length, generated_at: now() };
+});
 void fullName; void currentAdmission;

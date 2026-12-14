@@ -7,6 +7,7 @@ import { hashPassword, passwordPolicyError } from '../crypto.ts';
 import { ROLE_LABELS, ROLE_PERMS, type Role } from '../rbac.ts';
 import { config } from '../config.ts';
 import { int } from '../lib.ts';
+import { getSessionFacility } from './auth.ts';
 
 const roles = Object.keys(ROLE_LABELS) as [Role, ...Role[]];
 const hrs = (h: number) => new Date(Date.now() - h * 3600_000).toISOString();
@@ -72,4 +73,65 @@ POST('/api/security/backup', 'security:admin', async (c) => {
   audit(c.actor(), 'backup.create', 'database', null, 'ok'); return { file: dest, note: 'Copy off-host, encrypt, and test restores regularly. Contains PHI and the encrypted-field ciphertext — the DATA_ENCRYPTION_KEY must be backed up separately.' };
 });
 GET('/api/security/consents', 'security:view', () => ({ summary: all("SELECT type, SUM(granted) granted, COUNT(*) total FROM consents GROUP BY type"), recent: all("SELECT c.type, c.granted, c.updated_at, c.updated_by, p.mrn FROM consents c JOIN patients p ON p.id=c.patient_id ORDER BY c.updated_at DESC LIMIT 15") }));
+
+GET('/api/security/compliance', 'security:view', (c) => {
+  audit(c.actor(), 'compliance.view', 'security', null);
+  const chain = verifyChain();
+  const totalPatients = get<any>('SELECT COUNT(*) n FROM patients')?.n ?? 0;
+  const encPatients = get<any>('SELECT COUNT(*) n FROM patients WHERE national_id_enc IS NOT NULL')?.n ?? 0;
+  const signedNotes = get<any>('SELECT COUNT(*) n FROM notes WHERE signed=1')?.n ?? 0;
+  const totalNotes = get<any>('SELECT COUNT(*) n FROM notes')?.n ?? 0;
+  const codedConds = get<any>("SELECT COUNT(*) n FROM conditions WHERE icd10 IS NOT NULL AND trim(icd10)<>''")?.n ?? 0;
+  const totalConds = get<any>('SELECT COUNT(*) n FROM conditions')?.n ?? 0;
+  const treatConsents = get<any>("SELECT SUM(granted) g, COUNT(*) c FROM consents WHERE type='treatment'") ?? { g: 0, c: 0 };
+  const priv = get<any>("SELECT COUNT(*) n, SUM(mfa_enabled) mfa FROM users WHERE active=1 AND role IN ('super_admin','hospital_admin','medical_director')") ?? { n: 0, mfa: 0 };
+  const ctrlWitness = get<any>("SELECT COUNT(*) n FROM audit_log WHERE action='controlled.dispense'")?.n ?? 0;
+  const breakGlass = all("SELECT ts, username, role, entity_id, detail FROM audit_log WHERE action='phi.break_glass' ORDER BY seq DESC LIMIT 15");
+
+  const checks = [
+    { domain: 'Data Protection Act', control: 'Field-level PII encryption (AES-256-GCM)', ok: !!process.env.DATA_ENCRYPTION_KEY && encPatients > 0, detail: `${encPatients}/${totalPatients} patient national IDs encrypted; ${process.env.DATA_ENCRYPTION_KEY ? 'DATA_ENCRYPTION_KEY active' : 'set DATA_ENCRYPTION_KEY for production'}` },
+    { domain: 'Data Protection Act', control: 'Explicit patient consent registry & self-service', ok: (treatConsents.c ?? 0) > 0, detail: `${treatConsents.g ?? 0}/${treatConsents.c ?? 0} treatment consents recorded` },
+    { domain: 'Digital Health Act / Audit', control: 'Tamper-evident hash-chained audit trail (no PHI in logs)', ok: chain.ok, detail: `${chain.checked} immutable entries verified; READ/DENIED/BREAK-GLASS audited` },
+    { domain: 'Digital Health Act / Access', control: 'Role-Based Access Control (RBAC) & idle lock (<= 30m)', ok: config.sessionIdleMs <= 30 * 60_000, detail: `${roles.length} clinical/admin roles · ${config.sessionIdleMs / 60000} min idle timeout` },
+    { domain: 'Digital Health Act / Access', control: 'MFA enforced for privileged governance accounts', ok: priv.n > 0 && priv.mfa === priv.n, detail: `${priv.mfa ?? 0}/${priv.n} privileged accounts MFA-enabled` },
+    { domain: 'Interoperability (HL7 FHIR)', control: 'HL7 FHIR R4 Bundle & LOINC vitals export', ok: true, detail: 'Active on /api/patients/:id/fhir (Patient, Condition, Observation, MedicationRequest, Encounter)' },
+    { domain: 'Ministry / WHO Coding', control: 'ICD-10 morbidity coding on clinical diagnoses', ok: totalConds === 0 || codedConds === totalConds, detail: `${codedConds}/${totalConds} diagnoses mapped to ICD-10 codes` },
+    { domain: 'Clinical Governance', control: 'SHA-256 locked clinician e-signatures & witness dispense', ok: signedNotes > 0 || totalNotes === 0, detail: `${signedNotes}/${totalNotes} notes e-signed · ${ctrlWitness} controlled-drug witness logs` },
+    { domain: 'Statutory Retention', control: 'Non-destructive medical record retention (10y EMR / 7y Billing)', ok: true, detail: 'Clinical & financial records protected from auto-deletion; online SQLite backup supported' },
+    { domain: 'Transport & Production', control: 'HTTPS secure cookies + production seed lock', ok: config.cookieSecure && !config.seedDemo, detail: `${config.cookieSecure ? 'COOKIE_SECURE=true' : 'Enable COOKIE_SECURE=true behind TLS'} · ${config.seedDemo ? 'Disable SEED_DEMO for live go-live' : 'Demo accounts disabled'}` },
+  ];
+
+  const passed = checks.filter((x) => x.ok).length;
+  const fac = getSessionFacility(c.sessionId ?? undefined);
+  const statutoryReturn = {
+    period: now().slice(0, 7),
+    generated_at: now(),
+    facility_code: fac.facility,
+    mfl_code: fac.mflCode,
+    facility_name: fac.facilityName,
+    facility_level: fac.facilityLevel,
+    metrics: {
+      registered_patients: totalPatients,
+      outpatient_appointments: get<any>('SELECT COUNT(*) n FROM appointments')?.n ?? 0,
+      emergency_visits: get<any>('SELECT COUNT(*) n FROM ed_visits')?.n ?? 0,
+      inpatient_admissions: get<any>('SELECT COUNT(*) n FROM admissions')?.n ?? 0,
+      inpatient_discharges: get<any>("SELECT COUNT(*) n FROM admissions WHERE status='discharged'")?.n ?? 0,
+      lab_tests_verified: get<any>("SELECT COUNT(*) n FROM lab_orders WHERE status='verified'")?.n ?? 0,
+      imaging_studies_reported: get<any>("SELECT COUNT(*) n FROM imaging_orders WHERE status IN ('reported','verified')")?.n ?? 0,
+      prescriptions_dispensed: get<any>("SELECT COUNT(*) n FROM prescriptions WHERE status='dispensed'")?.n ?? 0,
+      insurance_claims_submitted: get<any>("SELECT COUNT(*) n FROM claims WHERE status IN ('submitted','approved','paid')")?.n ?? 0,
+      break_glass_events: breakGlass.length,
+    },
+    morbidity_icd10: all("SELECT COALESCE(NULLIF(trim(icd10),''), 'UNSPECIFIED') icd10, name, COUNT(*) cases FROM conditions GROUP BY icd10, name ORDER BY cases DESC, name LIMIT 15"),
+    break_glass_log: breakGlass,
+  };
+
+  return {
+    scorePct: Math.round((passed / checks.length) * 100),
+    passed,
+    total: checks.length,
+    checks,
+    statutoryReturn,
+  };
+});
 void DELETE;

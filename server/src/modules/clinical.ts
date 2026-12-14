@@ -22,7 +22,8 @@ GET('/api/lab/orders', 'lab:read', (c) => {
 POST('/api/lab/orders', 'lab:order', (c) => {
   const b = c.parse(z.object({ patient_id: z.number().int(), test_code: z.string().max(10), priority: z.enum(['routine', 'urgent', 'stat']).default('routine') }));
   patientOr404(b.patient_id); const t = labTest(b.test_code); if (!t) throw new HttpError(422, 'unknown_test');
-  const n = Number((get<any>('SELECT MAX(barcode) b FROM lab_orders')?.b || 'AUL00100000').slice(3)) + 1;
+  const parsed = Number((get<any>('SELECT MAX(barcode) b FROM lab_orders')?.b || 'AUL00100000').slice(3));
+  const n = (Number.isFinite(parsed) ? parsed : 100000) + 1;
   const id = insert('lab_orders', { patient_id: b.patient_id, test_code: t.code, test_name: t.name, priority: b.priority, status: 'ordered', barcode: `AUL${String(n).padStart(8, '0')}`, ordered_by: c.user!.name, ordered_at: now(), unit: t.unit, ref_low: t.low, ref_high: t.high });
   audit(c.actor(), 'lab.order', 'patient', b.patient_id, 'ok', `lab=${id}`); return { id, barcode: `AUL${String(n).padStart(8, '0')}` };
 });
@@ -37,7 +38,9 @@ POST('/api/lab/orders/:id/advance', 'lab:process', (c) => {
 POST('/api/lab/orders/:id/result', 'lab:process', (c) => {
   const o = get('SELECT * FROM lab_orders WHERE id=?', int(c.params.id)); if (!o) throw new HttpError(404, 'not_found');
   if (!['received', 'analysed'].includes(o.status)) throw new HttpError(409, 'invalid_transition', 'Specimen must be received before result entry');
-  const b = c.parse(z.object({ value: z.number().finite().min(-1000).max(100000), comment: z.string().max(300).optional() })), t = labTest(o.test_code)!, flag = flagFor(t, b.value);
+  const b = c.parse(z.object({ value: z.number().finite().min(-1000).max(100000), comment: z.string().max(300).optional() }));
+  const t = labTest(o.test_code); if (!t) throw new HttpError(422, 'unknown_test', `Unknown lab test code ${o.test_code}`);
+  const flag = flagFor(t, b.value);
   update('lab_orders', o.id, { value: b.value, flag, status: 'resulted', resulted_at: now(), comment: b.comment ?? null });
   if (flag === 'LL' || flag === 'HH') insert('tasks', { patient_id: o.patient_id, text: `CRITICAL RESULT ${o.test_name} ${b.value} ${o.unit} — acknowledge and act`, due_at: now(), priority: 'high', created_by: 'Laboratory' });
   audit(c.actor(), flag === 'LL' || flag === 'HH' ? 'lab.result_critical' : 'lab.result', 'patient', o.patient_id, 'ok', `lab=${o.id};flag=${flag}`); return { flag, critical: flag === 'LL' || flag === 'HH' };
@@ -68,7 +71,8 @@ GET('/api/radiology/worklist', 'rad:read', (c) => {
 });
 POST('/api/radiology/orders', 'rad:order', (c) => {
   const b = c.parse(z.object({ patient_id: z.number().int(), modality: z.enum(['XR', 'CT', 'MRI', 'US']), body_part: z.string().trim().min(2).max(60), priority: z.enum(['routine', 'urgent']).default('routine'), indication: z.string().trim().min(3).max(200) }));
-  patientOr404(b.patient_id); const n = Number((get<any>('SELECT MAX(accession) a FROM imaging_orders')?.a || 'ACC2026000').slice(3)) + 1;
+  patientOr404(b.patient_id); const accNum = Number((get<any>('SELECT MAX(accession) a FROM imaging_orders')?.a || 'ACC2026000').slice(3));
+  const n = (Number.isFinite(accNum) ? accNum : 2026000) + 1;
   const id = insert('imaging_orders', { ...b, status: 'requested', accession: `ACC${n}`, requested_by: c.user!.name, requested_at: now() }); audit(c.actor(), 'imaging.order', 'patient', b.patient_id, 'ok', `img=${id}`); return { id, accession: `ACC${n}` };
 });
 const IMG_ALL = ['rad:report', 'rad:order'] as any;
@@ -108,17 +112,18 @@ export function safetyChecks(patientId: number, drugId: number, excludeRx?: numb
   for (const a of allergyConflicts(drugLite(d), al)) warnings.push({ type: 'allergy', severity: a.severity === 'severe' ? 'severe' : 'major', note: `Documented ${a.severity} allergy to ${a.substance}${a.reaction ? ` (${a.reaction})` : ''}` });
   for (const x of active) { if (x.id === d.id) warnings.push({ type: 'duplicate', severity: 'moderate', note: `${d.generic} is already prescribed` }); for (const i of interactionsBetween(drugLite(d), drugLite(x))) warnings.push({ type: 'interaction', severity: i.severity, note: `${d.generic} + ${x.generic}: ${i.note}` }); }
   const lastK = get<any>("SELECT value FROM lab_orders WHERE patient_id=? AND test_code='K' AND value IS NOT NULL ORDER BY resulted_at DESC LIMIT 1", patientId);
-  if (lastK && lastK.value > 5.1 && ['ace inhibitor', 'diuretic'].includes(d.class) && d.generic === 'spironolactone' || (lastK?.value > 5.1 && d.generic === 'potassium chloride')) warnings.push({ type: 'lab', severity: 'major', note: `Latest potassium ${lastK.value} mmol/L is above range` });
+  if (lastK && lastK.value > 5.1 && ((['ace inhibitor', 'diuretic'].includes(d.class || '') && d.generic === 'spironolactone') || d.generic === 'potassium chloride')) warnings.push({ type: 'lab', severity: 'major', note: `Latest potassium ${lastK.value} mmol/L is above range` });
   return { drug: d, warnings, requires_override: warnings.some((w) => ['severe', 'major', 'contraindicated'].includes(w.severity)) };
 }
 const qtyFor = (rx: any) => Math.min(200, ({ 'once daily': 1, 'twice daily': 2, 'three times daily': 3, 'as required': 1 } as any)[rx.frequency] ?? 1) * Math.min(30, rx.duration_days || 1);
 
 GET('/api/pharmacy/inventory', 'pharm:read', () => {
-  const recent = (cls: string, from: number, to: number) => get<any>("SELECT SUM(units) u FROM pharmacy_usage WHERE drug_class=? AND date >= date('now', ?) AND date < date('now', ?)", cls, `-${from} days`, `-${to} days`).u ?? 0;
+  const recent = (cls: string, from: number, to: number) => get<any>("SELECT SUM(units) u FROM pharmacy_usage WHERE drug_class=? AND date >= date('now', ?) AND date < date('now', ?)", cls, `-${from} days`, `-${to} days`)?.u ?? 0;
   const drugs = all('SELECT * FROM drugs ORDER BY name').map((d: any) => {
-    const r = recent(d.class, 14, 0), p = recent(d.class, 28, 14), trend = p ? Math.max(0.6, Math.min(1.6, r / p)) : 1, burn = d.daily_use * trend, days = burn ? d.stock / burn : 999;
-    const dte = Math.floor((new Date(d.expiry_date).getTime() - Date.now()) / 86400000);
-    return { ...d, burn_per_day: Math.round(burn * 10) / 10, days_cover: Math.round(days * 10) / 10, predicted_stockout: days < 999 ? new Date(Date.now() + days * 86400000).toISOString().slice(0, 10) : null, days_to_expiry: dte, flags: [d.stock <= d.reorder_level ? 'low' : null, dte < 0 ? 'expired' : dte <= 60 ? 'expiring' : null, d.controlled ? 'controlled' : null].filter(Boolean) };
+    const r = recent(d.class, 14, 0), p = recent(d.class, 28, 14), trend = p ? Math.max(0.6, Math.min(1.6, r / p)) : 1, burn = (d.daily_use || 0) * trend, days = burn > 0 ? d.stock / burn : 999;
+    const expMs = d.expiry_date ? Date.parse(d.expiry_date) : NaN;
+    const dte = Number.isFinite(expMs) ? Math.floor((expMs - Date.now()) / 86400000) : 999;
+    return { ...d, burn_per_day: Math.round(burn * 10) / 10, days_cover: Math.round(days * 10) / 10, predicted_stockout: Number.isFinite(days) && days < 999 ? new Date(Date.now() + days * 86400000).toISOString().slice(0, 10) : null, days_to_expiry: dte, flags: [d.stock <= d.reorder_level ? 'low' : null, dte < 0 ? 'expired' : dte <= 60 ? 'expiring' : null, d.controlled ? 'controlled' : null].filter(Boolean) };
   });
   return { drugs, summary: { low: drugs.filter((d: any) => d.flags.includes('low')).length, expiring: drugs.filter((d: any) => d.flags.includes('expiring')).length, expired: drugs.filter((d: any) => d.flags.includes('expired')).length, lines: drugs.length } };
 });
@@ -145,9 +150,11 @@ POST('/api/pharmacy/prescriptions/:id/verify', 'pharm:verify', (c) => {
 });
 POST('/api/pharmacy/prescriptions/:id/dispense', 'pharm:dispense', (c) => {
   const rx = get('SELECT * FROM prescriptions WHERE id=?', int(c.params.id)); if (!rx || rx.status !== 'verified') throw new HttpError(409, 'invalid_transition', 'Prescription must be verified first');
-  const b = c.parse(z.object({ witness: z.string().trim().max(80).optional() })), d = get('SELECT * FROM drugs WHERE id=?', rx.drug_id)!, qty = qtyFor(rx);
+  const b = c.parse(z.object({ witness: z.string().trim().max(80).optional() })), d = get('SELECT * FROM drugs WHERE id=?', rx.drug_id);
+  if (!d) throw new HttpError(404, 'drug_not_found', 'Drug line no longer exists');
+  const qty = qtyFor(rx);
   if (d.controlled && (!b.witness || b.witness.toLowerCase() === c.user!.name.toLowerCase())) throw new HttpError(422, 'witness_required', 'Controlled medication requires an independent witness');
-  if (d.expiry_date < now().slice(0, 10)) throw new HttpError(409, 'expired_stock', 'Stock line is expired — cannot dispense');
+  if (d.expiry_date && d.expiry_date < now().slice(0, 10)) throw new HttpError(409, 'expired_stock', 'Stock line is expired — cannot dispense');
   if (d.stock < qty) throw new HttpError(409, 'insufficient_stock', `Need ${qty}, only ${d.stock} on hand`);
   const finalCheck = safetyChecks(rx.patient_id, rx.drug_id, rx.id); if (finalCheck.warnings.some((w) => w.type === 'allergy') && !rx.override_reason) throw new HttpError(409, 'allergy_conflict', 'Allergy conflict at dispensing — return to prescriber');
   tx(() => { update('drugs', d.id, { stock: d.stock - qty }); update('prescriptions', rx.id, { status: 'dispensed', dispensed_by: c.user!.name, dispensed_at: now() }); insert('dispensing', { prescription_id: rx.id, drug_id: d.id, qty, by_user: c.user!.name, witness: b.witness ?? null, at: now(), controlled: d.controlled }); });

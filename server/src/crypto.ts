@@ -16,9 +16,9 @@ export function encrypt(plain: string | null | undefined): string | null {
   return ['v1', iv.toString('base64'), c.getAuthTag().toString('base64'), ct.toString('base64')].join(':');
 }
 export function decrypt(blob: string | null | undefined): string | null {
-  if (!blob) return null;
+  if (!blob || typeof blob !== 'string') return null;
   const [v, iv, tag, ct] = blob.split(':');
-  if (v !== 'v1') return null;
+  if (v !== 'v1' || !iv || !tag || !ct) return null;
   try {
     const d = createDecipheriv('aes-256-gcm', config.dataKey, Buffer.from(iv, 'base64'));
     d.setAuthTag(Buffer.from(tag, 'base64'));
@@ -34,11 +34,20 @@ export async function hashPassword(pw: string): Promise<string> {
   return `scrypt$${N}$${r}$${p}$${salt.toString('base64')}$${h.toString('base64')}`;
 }
 export async function verifyPassword(pw: string, stored: string): Promise<boolean> {
-  const [alg, N, r, p, salt, hash] = stored.split('$');
-  if (alg !== 'scrypt') return false;
-  const want = Buffer.from(hash, 'base64');
-  const got = await scrypt(pw, Buffer.from(salt, 'base64'), want.length, { N: +N, r: +r, p: +p, maxmem: 512 * 1024 * 1024 });
-  return timingSafeEqual(got, want);
+  if (!stored || typeof stored !== 'string') return false;
+  const parts = stored.split('$');
+  if (parts.length !== 6) return false;
+  const [alg, N, r, p, salt, hash] = parts;
+  const nVal = Number(N), rVal = Number(r), pVal = Number(p);
+  if (alg !== 'scrypt' || !salt || !hash || !Number.isFinite(nVal) || !Number.isFinite(rVal) || !Number.isFinite(pVal) || nVal < 2 || rVal < 1 || pVal < 1) return false;
+  try {
+    const want = Buffer.from(hash, 'base64');
+    if (!want.length) return false;
+    const got = await scrypt(pw, Buffer.from(salt, 'base64'), want.length, { N: nVal, r: rVal, p: pVal, maxmem: 512 * 1024 * 1024 });
+    return got.length === want.length && timingSafeEqual(got, want);
+  } catch {
+    return false;
+  }
 }
 export function passwordPolicyError(pw: string): string | null {
   if (pw.length < 12) return 'Password must be at least 12 characters';

@@ -72,7 +72,7 @@ const securityHeaders: Record<string, string> = {
   ...(config.cookieSecure ? { 'Strict-Transport-Security': 'max-age=31536000; includeSubDomains' } : {}),
 };
 const staticHeaders: Record<string, string> = {
-  'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; object-src 'none'",
+  'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data:; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self'; base-uri 'none'; form-action 'self'; object-src 'none'",
   'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer',
   'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), payment=()',
   ...(config.cookieSecure ? { 'Strict-Transport-Security': 'max-age=31536000; includeSubDomains' } : {}),
@@ -80,13 +80,19 @@ const staticHeaders: Record<string, string> = {
 const MIME: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.json': 'application/json', '.png': 'image/png', '.ico': 'image/x-icon', '.woff2': 'font/woff2' };
 
 function send(res: ServerResponse, status: number, body: unknown, extra: Record<string, string | string[]> = {}) {
-  const payload = typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body ?? null);
-  res.writeHead(status, { ...securityHeaders, 'Content-Type': 'application/json; charset=utf-8', ...extra });
-  res.end(payload);
+  if (res.headersSent || res.writableEnded) return;
+  try {
+    const payload = typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body ?? null);
+    res.writeHead(status, { ...securityHeaders, 'Content-Type': 'application/json; charset=utf-8', ...extra });
+    res.end(payload);
+  } catch (e: any) {
+    log('error', 'send_failed', { err: e?.name, msg: String(e?.message).slice(0, 120) });
+    if (!res.writableEnded) try { res.end(); } catch {}
+  }
 }
 
 async function readBody(req: IncomingMessage, limit = 1_000_000): Promise<any> {
-  if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method!)) return undefined;
+  if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method || '')) return undefined;
   const chunks: Buffer[] = []; let n = 0;
   for await (const c of req) { n += c.length; if (n > limit) throw new HttpError(413, 'payload_too_large'); chunks.push(c as Buffer); }
   if (!n) return {};
@@ -95,13 +101,16 @@ async function readBody(req: IncomingMessage, limit = 1_000_000): Promise<any> {
 }
 
 async function serveStatic(url: URL, res: ServerResponse) {
-  let p = normalize(decodeURIComponent(url.pathname)).replace(/^(\.\.[/\\])+/, '');
+  let decoded = '/';
+  try { decoded = decodeURIComponent(url.pathname); } catch { return send(res, 400, { error: 'bad_path' }); }
+  const p = normalize(decoded).replace(/^(\.\.[/\\])+/, '');
   let file = join(config.webRoot, p === '/' ? 'index.html' : p);
   if (!resolve(file).startsWith(config.webRoot)) return send(res, 403, { error: 'forbidden' });
   try { if (!(await stat(file)).isFile()) throw 0; } catch { file = join(config.webRoot, 'index.html'); }
   try {
     const data = await readFile(file);
     const hashed = /\/assets\//.test(file);
+    if (res.headersSent || res.writableEnded) return;
     res.writeHead(200, { ...staticHeaders, 'Content-Type': MIME[extname(file)] || 'application/octet-stream', 'Cache-Control': hashed ? 'public, max-age=31536000, immutable' : 'no-cache' });
     res.end(data);
   } catch { send(res, 404, { error: 'frontend_not_built', hint: 'run: npm run build' }); }
@@ -109,9 +118,10 @@ async function serveStatic(url: URL, res: ServerResponse) {
 
 export async function handle(req: IncomingMessage, res: ServerResponse) {
   const t0 = Date.now(), reqId = randomUUID().slice(0, 8);
-  const url = new URL(req.url || '/', 'http://localhost');
+  let url: URL;
+  try { url = new URL(req.url || '/', 'http://localhost'); } catch { return send(res, 400, { error: 'bad_url', requestId: reqId }); }
   const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-  const ip = (config.trustProxy && fwd) || req.socket.remoteAddress || 'unknown';
+  const ip = (config.trustProxy && fwd) || req.socket?.remoteAddress || 'unknown';
   let user: User | null = null, status = 200;
   try {
     if (!url.pathname.startsWith('/api/')) return await serveStatic(url, res);
@@ -121,14 +131,18 @@ export async function handle(req: IncomingMessage, res: ServerResponse) {
     const { r, m } = match;
     const ses = loadSession(parseCookies(req.headers.cookie).au_session);
     user = ses?.user ?? null;
+    const params: Record<string, string> = {};
+    for (let i = 0; i < r.keys.length; i++) {
+      try { params[r.keys[i]] = decodeURIComponent(m![i + 1]); } catch { throw new HttpError(400, 'bad_param'); }
+    }
     const ctx: Ctx = {
       req, res, url, ip, reqId, user, sessionId: ses?.sessionId ?? null, query: Object.fromEntries(url.searchParams),
-      params: Object.fromEntries(r.keys.map((k, i) => [k, decodeURIComponent(m![i + 1])])), body: undefined,
+      params, body: undefined,
       parse: (schema) => { try { return schema.parse(ctx.body ?? {}); } catch (e) { if (e instanceof ZodError) throw new HttpError(422, 'validation_failed', e.issues.map((i) => `${i.path.join('.') || 'body'}: ${i.message}`).join('; ')); throw e; } },
       actor: () => ({ id: user?.id, username: user?.username, role: user?.role, ip }),
     };
     if (!r.open) {
-      if (!user) throw new HttpError(401, 'unauthenticated');
+      if (!user || !ses) throw new HttpError(401, 'unauthenticated');
       if (req.method !== 'GET' && !r.csrfExempt) {
         const origin = req.headers.origin;
         const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
@@ -137,7 +151,7 @@ export async function handle(req: IncomingMessage, res: ServerResponse) {
           try { originHost = new URL(origin).host; } catch {}
           if (!originHost || originHost !== reqHost) { audit(ctx.actor(), 'csrf.origin_mismatch', null, null, 'denied'); throw new HttpError(403, 'bad_origin'); }
         }
-        if (req.headers['x-csrf-token'] !== ses!.csrf) { audit(ctx.actor(), 'csrf.invalid', null, null, 'denied'); throw new HttpError(403, 'csrf_invalid'); }
+        if (req.headers['x-csrf-token'] !== ses.csrf) { audit(ctx.actor(), 'csrf.invalid', null, null, 'denied'); throw new HttpError(403, 'csrf_invalid'); }
       }
       if (r.perm) {
         const need = Array.isArray(r.perm) ? r.perm : [r.perm];
@@ -146,8 +160,7 @@ export async function handle(req: IncomingMessage, res: ServerResponse) {
     }
     ctx.body = await readBody(req);
     const out = await r.h(ctx);
-    if (res.writableEnded) return;
-    if (ctx.setCookie) res.setHeader('Set-Cookie', ctx.setCookie);
+    if (res.writableEnded || res.headersSent) return;
     send(res, status = 200, out ?? { ok: true }, { 'Cache-Control': 'no-store', ...(ctx.setCookie ? { 'Set-Cookie': ctx.setCookie } : {}) });
   } catch (e: any) {
     if (e instanceof HttpError) { status = e.status; send(res, status, { error: e.code, message: e.message === e.code ? undefined : e.message, requestId: reqId }, { 'Cache-Control': 'no-store' }); }
@@ -157,5 +170,10 @@ export async function handle(req: IncomingMessage, res: ServerResponse) {
   }
 }
 
-export const makeServer = () => createServer((req, res) => { handle(req, res); });
+export const makeServer = () => createServer((req, res) => {
+  handle(req, res).catch((e: any) => {
+    log('error', 'fatal_req', { err: e?.name, msg: String(e?.message).slice(0, 160) });
+    send(res, 500, { error: 'internal_error' });
+  });
+});
 export { all, get, run };

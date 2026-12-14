@@ -37,17 +37,23 @@ export function Logo3D({ size = 280, intro = false, cycleMs = 0, reactToNav = fa
     const scatter: V[] = SHAPES[0].nodes.map((_, i) => [(rnd(i) - 0.5) * 5, (rnd(i + 40) - 0.5) * 5, (rnd(i + 80) - 0.5) * 5]);
     const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
     let cur = 0, prev = 0, from: V[] = intro && !reduce ? scatter : SHAPES[0].nodes, mt = intro && !reduce ? 0 : 1, stagger = intro && !reduce, raf = 0, last = performance.now(), settled = false; const t0 = last;
+    let aimX = 0, aimY = 0, ptrX = 0, ptrY = 0;
     const pos: V[] = from.map((v) => [...v] as V);
     const morphTo = (n: number) => { if (mt < 0.6) return; from = pos.map((v) => [...v] as V); prev = cur; cur = n % SHAPES.length; mt = 0; stagger = false; };
     const onNav = () => morphTo(cur + 1); if (reactToNav) window.addEventListener('au-morph', onNav);
+    const onMove = (e: PointerEvent) => { const r = cv.getBoundingClientRect(); aimX = ((e.clientX - r.left) / r.width - 0.5) * 1.1; aimY = ((e.clientY - r.top) / r.height - 0.5) * 0.7; };
+    const onLeave = () => { aimX = 0; aimY = 0; };
+    const onClick = () => { morphTo(cur + 1); };
+    cv.addEventListener('pointermove', onMove); cv.addEventListener('pointerleave', onLeave); cv.addEventListener('click', onClick);
     const timer = cycleMs ? setInterval(() => morphTo(cur + 1), cycleMs) : 0;
     const frame = (now: number) => {
       const dt = Math.min(0.05, (now - last) / 1000); last = now; const t = (now - t0) / 1000;
+      ptrX += (aimX - ptrX) * Math.min(1, dt * 8); ptrY += (aimY - ptrY) * Math.min(1, dt * 8);
       mt = Math.min(1, mt + dt / (stagger ? 2.6 : 1.15));
       const tgt = SHAPES[cur].nodes;
       for (let i = 0; i < COUNT; i++) { const k = stagger ? ease(Math.max(0, Math.min(1, (mt * 2.6 - 0.1 - i * 0.045) / 1.3))) : ease(mt); for (let a = 0; a < 3; a++) pos[i][a] = from[i][a] + (tgt[i][a] - from[i][a]) * k; }
       if (stagger && mt >= 1 && !settled) { settled = true; stagger = false; onSettled?.(); }
-      const flip = mt < 1 && !stagger ? Math.sin(Math.PI * mt) * Math.PI * 0.9 : 0, yaw = (reduce ? 0.3 : Math.sin(t * 0.6) * 0.55) + flip, pitch = 0.16 + Math.sin(t * 0.45) * 0.07;
+      const flip = mt < 1 && !stagger ? Math.sin(Math.PI * mt) * Math.PI * 0.9 : 0, yaw = (reduce ? 0.3 : Math.sin(t * 0.6) * 0.55) + flip + ptrX, pitch = 0.16 + Math.sin(t * 0.45) * 0.07 - ptrY;
       const s = size * (mini ? 0.33 : 0.3);
       const P = pos.map((n, i) => { const x1 = n[0] * Math.cos(yaw) + n[2] * Math.sin(yaw), z1 = -n[0] * Math.sin(yaw) + n[2] * Math.cos(yaw), y2 = n[1] * Math.cos(pitch) - z1 * Math.sin(pitch), z2 = n[1] * Math.sin(pitch) + z1 * Math.cos(pitch), f = 3.2 / (3.2 + z2); return { x: size / 2 + x1 * s * f, y: size / 2 + y2 * s * f, z: z2, f, k: stagger ? ease(Math.max(0, Math.min(1, (mt * 2.6 - 0.1 - i * 0.045) / 1.3))) : 1 }; });
       ctx.clearRect(0, 0, size, size);
@@ -60,9 +66,9 @@ export function Logo3D({ size = 280, intro = false, cycleMs = 0, reactToNav = fa
       if (!reduce || mt < 1) raf = requestAnimationFrame(frame);
     };
     raf = requestAnimationFrame(frame); if (reduce) onSettled?.();
-    return () => { cancelAnimationFrame(raf); clearInterval(timer); window.removeEventListener('au-morph', onNav); };
+    return () => { cancelAnimationFrame(raf); clearInterval(timer); window.removeEventListener('au-morph', onNav); cv.removeEventListener('pointermove', onMove); cv.removeEventListener('pointerleave', onLeave); cv.removeEventListener('click', onClick); };
   }, [size, intro, cycleMs, reactToNav, mini]);
-  return <canvas ref={ref} style={{ width: size, height: size, flex: 'none' }} role="img" aria-label="AURELIA by Abuya animated 3D logo" />;
+  return <canvas ref={ref} style={{ width: size, height: size, flex: 'none', cursor: 'pointer' }} role="img" aria-label="AURELIA by Abuya animated 3D logo" />;
 }
 export const Wordmark = ({ big }: { big?: boolean }) => <div className="wm"><b style={big ? { fontSize: 44 } : undefined}>AURELIA</b><span>by <em>Abuya</em></span></div>;
 

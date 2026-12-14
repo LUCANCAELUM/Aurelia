@@ -9,18 +9,21 @@ import { admitToBed, ED_TARGET_MIN } from './ops.ts';
 
 /** Seasonal-naive + trend projection with an ~80% band. Statistical projection on the supplied history only. */
 export function forecast(series: { date: string; v: number }[], horizon: number) {
-  const hist = series.slice(-56); if (hist.length < 14) return [];
+  const hist = series.slice(-56).filter((h) => h && Number.isFinite(h.v) && !isNaN(Date.parse(h.date + 'T00:00:00Z')));
+  if (hist.length < 14) return [];
   const dow = (d: string) => new Date(d + 'T00:00:00Z').getUTCDay(), mean = (a: number[]) => a.reduce((x, y) => x + y, 0) / (a.length || 1);
-  const overall = mean(hist.map((h) => h.v)), factor = Array.from({ length: 7 }, (_, d) => { const xs = hist.filter((h) => dow(h.date) === d).map((h) => h.v); return xs.length ? mean(xs) / overall : 1; });
+  const overall = mean(hist.map((h) => h.v)), factor = Array.from({ length: 7 }, (_, d) => { const xs = hist.filter((h) => dow(h.date) === d).map((h) => h.v); const raw = xs.length && overall ? mean(xs) / overall : 1; return Number.isFinite(raw) && raw > 0.05 ? raw : 1; });
   const de = hist.slice(-28).map((h) => h.v / factor[dow(h.date)]), n = de.length, xm = (n - 1) / 2, ym = mean(de);
-  const slope = de.reduce((s, y, i) => s + (i - xm) * (y - ym), 0) / de.reduce((s, _, i) => s + (i - xm) ** 2, 0), level = ym + slope * (n - 1 - xm);
+  const denom = de.reduce((s, _, i) => s + (i - xm) ** 2, 0);
+  const slope = denom ? de.reduce((s, y, i) => s + (i - xm) * (y - ym), 0) / denom : 0, level = ym + slope * (n - 1 - xm);
   const resid = de.map((y, i) => y - (ym + slope * (i - xm))), sd = Math.sqrt(mean(resid.map((r) => r * r)));
   const last = new Date(hist[hist.length - 1].date + 'T00:00:00Z');
+  if (isNaN(last.getTime())) return [];
   return Array.from({ length: horizon }, (_, h) => { const d = new Date(last.getTime() + (h + 1) * 86400000), ds = d.toISOString().slice(0, 10), f = factor[d.getUTCDay()], v = (level + slope * (h + 1)) * f, band = 1.28 * sd * f * Math.sqrt(1 + (h + 1) / 14); return { date: ds, v: Math.round(v * 10) / 10, lo: Math.round((v - band) * 10) / 10, hi: Math.round((v + band) * 10) / 10 }; });
 }
 const metricSeries = (col: string, days = 120) => all(`SELECT date, ${col} v FROM metrics_daily ORDER BY date DESC LIMIT ?`, days).reverse() as { date: string; v: number }[];
 const today = () => new Date().toISOString().slice(0, 10);
-const onShiftNow = (s: any) => { const h = new Date().getUTCHours() + new Date().getUTCMinutes() / 60, [a] = s.start.split(':').map(Number), [b] = s.end.split(':').map(Number); return a < b ? h >= a && h < b : h >= a || h < b; };
+const onShiftNow = (s: any) => { if (!s?.start || !s?.end) return false; const h = new Date().getUTCHours() + new Date().getUTCMinutes() / 60, [a] = s.start.split(':').map(Number), [b] = s.end.split(':').map(Number); return a < b ? h >= a && h < b : h >= a || h < b; };
 function staffToday() {
   const shifts = all("SELECT sh.*, s.role, s.name FROM shifts sh JOIN staff s ON s.id=sh.staff_id WHERE sh.date=? AND s.status='active'", today());
   const onLeave = new Set(all("SELECT staff_id FROM leave_requests WHERE status='approved' AND from_date<=? AND to_date>=?", today(), today()).map((l: any) => l.staff_id));
@@ -37,7 +40,7 @@ function alerts(limit = 10) {
     const v = get('SELECT * FROM vitals WHERE patient_id=? ORDER BY recorded_at DESC LIMIT 1', a.patient_id); if (!v) continue;
     const n = news2(v); if (n.level === 'high') out.push({ severity: 'critical', title: `NEWS2 ${n.score} — ${a.pn}`, detail: `${a.label}: ${n.response}`, route: 'workspace' }); else if (n.level === 'medium') out.push({ severity: 'warning', title: `NEWS2 ${n.score} — ${a.pn}`, detail: `${a.label}: ${n.response}`, route: 'workspace' });
   }
-  for (const d of all('SELECT * FROM drugs WHERE stock < daily_use*3')) out.push({ severity: 'warning', title: `Low stock: ${d.name}`, detail: `${d.stock} ${d.unit} ≈ ${(d.stock / d.daily_use).toFixed(1)} days cover`, route: 'pharmacy' });
+  for (const d of all('SELECT * FROM drugs WHERE daily_use > 0 AND stock < daily_use*3')) out.push({ severity: 'warning', title: `Low stock: ${d.name}`, detail: `${d.stock} ${d.unit} ≈ ${(d.stock / d.daily_use).toFixed(1)} days cover`, route: 'pharmacy' });
   const exp = get<any>("SELECT COUNT(*) n FROM drugs WHERE expiry_date < date('now')").n; if (exp) out.push({ severity: 'warning', title: `${exp} expired stock line(s) in pharmacy`, detail: 'Quarantine and dispose per policy', route: 'pharmacy' });
   const w = { critical: 0, warning: 1, info: 2 }; return out.sort((a, b) => w[a.severity] - w[b.severity]).slice(0, limit);
 }
@@ -57,7 +60,7 @@ function radar() {
   const freeBeds = all("SELECT b.id, b.label, b.isolation, w.name ward, w.type, w.department FROM beds b JOIN wards w ON w.id=b.ward_id WHERE b.status='available' ORDER BY w.type='general' DESC, b.id");
   if (awaiting.length) risks.push({ id: 'ed-boarding', severity: freeBeds.filter((b: any) => !b.isolation).length < awaiting.length ? 'high' : 'medium', title: `${awaiting.length} ED patient(s) awaiting inpatient beds`, why: 'Boarding blocks ED rooms and extends waits for new arrivals.', evidence: `${freeBeds.length} free inpatient beds; longest wait ${Math.max(...awaiting.map((a: any) => minutesSince(a.arrived_at)))} min`, action: 'Assign beds from Resource Brain suggestions below', route: 'beds' });
   for (const w of all('SELECT w.*, (SELECT COUNT(*) FROM beds b WHERE b.ward_id=w.id) cap, (SELECT COUNT(*) FROM beds b WHERE b.ward_id=w.id AND b.status=\'occupied\') occ, (SELECT COUNT(*) FROM beds b WHERE b.ward_id=w.id AND b.status=\'available\') free FROM wards w')) {
-    const pct = Math.round((w.occ / w.cap) * 100), perHour = (admPerDay * (w.cap / beds.total)) / 24, eta = w.free / Math.max(perHour, 0.02);
+    const pct = w.cap ? Math.round((w.occ / w.cap) * 100) : 0, share = beds.total ? w.cap / beds.total : 0, perHour = (admPerDay * share) / 24, eta = w.free / Math.max(perHour, 0.02);
     if (pct >= 85 && w.type !== 'isolation') risks.push({ id: `cap-${w.id}`, severity: pct >= 92 ? 'high' : 'medium', title: `${w.name} at ${pct}% occupancy`, why: `At the projected admission rate (${admPerDay}/day hospital-wide) the ward fills in ≈ ${Math.max(1, Math.round(eta))} h.`, evidence: `${w.occ}/${w.cap} beds occupied, ${w.free} free`, action: 'Expedite pending discharges; prepare overflow beds', eta_hours: Math.max(1, Math.round(eta)), route: 'beds' });
     if (pct < 60 && w.free >= 3) resources.push({ kind: 'beds', title: `${w.name}: ${w.free} free beds (${pct}% occupied)`, detail: 'Underused capacity — candidate for overflow or elective admissions' });
   }
@@ -128,7 +131,8 @@ GET('/api/analytics', 'analytics:view', (c) => {
   const range = [30, 60, 90].includes(Number(c.query.range)) ? Number(c.query.range) : 60; audit(c.actor(), 'analytics.view', 'analytics', null);
   const m = all('SELECT * FROM metrics_daily ORDER BY date DESC LIMIT ?', range).reverse();
   const dowAvg = Array.from({ length: 7 }, (_, d) => { const xs = m.filter((x: any) => new Date(x.date + 'T00:00:00Z').getUTCDay() === d); return Math.round(xs.reduce((s: number, x: any) => s + x.ed_visits, 0) / (xs.length || 1)); });
-  const pharm = all('SELECT drug_class, SUM(units) u FROM pharmacy_usage WHERE date >= ? GROUP BY drug_class ORDER BY u DESC LIMIT 8', m[0]?.date ?? '1970-01-01').map((r: any) => ({ drug_class: r.drug_class, units: r.u, prev: get<any>('SELECT SUM(units) u FROM pharmacy_usage WHERE drug_class=? AND date >= date(?, ?) AND date < ?', r.drug_class, m[0]?.date, `-${range} days`, m[0]?.date).u ?? 0 }));
+  const startDate = m[0]?.date ?? '1970-01-01';
+  const pharm = all('SELECT drug_class, SUM(units) u FROM pharmacy_usage WHERE date >= ? GROUP BY drug_class ORDER BY u DESC LIMIT 8', startDate).map((r: any) => ({ drug_class: r.drug_class, units: r.u, prev: get<any>('SELECT SUM(units) u FROM pharmacy_usage WHERE drug_class=? AND date >= date(?, ?) AND date < ?', r.drug_class, startDate, `-${range} days`, startDate)?.u ?? 0 }));
   const lab = all("SELECT priority, ROUND(AVG((julianday(resulted_at)-julianday(ordered_at))*1440)) tat, COUNT(*) n FROM lab_orders WHERE resulted_at IS NOT NULL GROUP BY priority");
   const dtd = all('SELECT arrived_at, seen_at FROM ed_visits WHERE seen_at IS NOT NULL').map((v: any) => (new Date(v.seen_at).getTime() - new Date(v.arrived_at).getTime()) / 60000).sort((a: number, b: number) => a - b);
   const claims = get<any>("SELECT SUM(status IN ('approved','paid')) ok, COUNT(*) n FROM claims WHERE status<>'draft'");

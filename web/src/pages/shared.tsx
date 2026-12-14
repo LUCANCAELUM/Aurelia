@@ -33,5 +33,5 @@ export function OrderImagingModal({ patientId, onClose, onDone }: { patientId?: 
   const pts = usePatientOptions(); if (!patientId && !pts.length) return null;
   return <FormModal title="Request imaging study" fields={[...(patientId ? [] : [{ name: 'patient_id', label: 'Patient', type: 'select' as const, options: pts, required: true }]), { name: 'modality', label: 'Modality', type: 'select', options: ['XR', 'CT', 'MRI', 'US'] }, { name: 'body_part', label: 'Body part', required: true, placeholder: 'e.g. Chest' }, { name: 'priority', label: 'Priority', type: 'select', options: ['routine', 'urgent'] }, { name: 'indication', label: 'Clinical indication', type: 'textarea', required: true }]} onSubmit={async (v) => { const r = await post('/api/radiology/orders', { patient_id: patientId, ...v }); toast(`Requested · accession ${r.accession}`); onDone?.(); }} onClose={onClose} submit="Send request" />;
 }
-export const initials = (n: string) => n.split(/\s+/).map((x) => x[0]).slice(0, 2).join('').toUpperCase();
+export const initials = (n: string) => (n || '').split(/\s+/).filter(Boolean).map((x) => x[0]).slice(0, 2).join('').toUpperCase();
 export { get };

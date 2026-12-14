@@ -257,6 +257,58 @@ test('errors and logs never expose patient data; bad input is rejected safely', 
   const bad = await fetch(`http://127.0.0.1:${(server.address() as any).port}/api/tasks`, { method: 'POST', headers: { cookie: d.cookie, 'x-csrf-token': d.csrf, 'content-type': 'text/plain', 'x-forwarded-for': '10.1.1.1' }, body: 'x' }); assert.equal(bad.status, 415);
   assert.ok(!db.all<any>('SELECT detail FROM audit_log').some((a) => /Sample|Jordan|SYN-/.test(a.detail || '')), 'audit detail has no PHI');
 });
+test('queue movement tracker, facility login metadata, government compliance, and crash resilience', async () => {
+  const s = await login('superadmin');
+  const qAll = await s.call('GET', '/api/queue');
+  assert.equal(qAll.status, 200);
+  assert.ok(Array.isArray(qAll.body.stages) && qAll.body.stages.length === 6);
+  assert.ok(Array.isArray(qAll.body.items) && typeof qAll.body.total === 'number');
+  for (const st of ['waiting', 'triage', 'consultation', 'diagnostics', 'pharmacy', 'billing']) {
+    assert.ok(qAll.body.stages.some((x: any) => x.id === st && typeof x.count === 'number'), `stage ${st} present`);
+  }
+  const qWait = await s.call('GET', '/api/queue?stage=waiting');
+  assert.equal(qWait.status, 200);
+  assert.ok(qWait.body.items.every((e: any) => e.stage === 'waiting'));
+
+  const facClient = anon();
+  const facLogin = await facClient.call('POST', '/api/auth/login', { username: 'doctor', password: PW, facility: 'AURELIA-WEST', branch: 'Outpatient Annex' });
+  assert.equal(facLogin.status, 200);
+  facClient.cookie = (facLogin.headers.get('set-cookie') || '').split(';')[0];
+  facClient.csrf = facLogin.body.csrf;
+  assert.equal(facLogin.body.user.facility, 'AURELIA-WEST');
+  assert.equal(facLogin.body.user.branch, 'Outpatient Annex');
+  assert.equal(facLogin.body.user.mflCode, 'MFL-18421');
+  assert.ok(facLogin.body.user.facilityName.includes('West'));
+  const me = await facClient.call('GET', '/api/auth/me');
+  assert.equal(me.status, 200);
+  assert.equal(me.body.user.facility, 'AURELIA-WEST');
+  assert.equal(me.body.user.mflCode, 'MFL-18421');
+
+  const bg = await facClient.call('POST', `/api/patients/${demoPatient()}/break-glass`, { code: 'emergency_life_threat' });
+  assert.equal(bg.status, 200);
+  assert.ok(db.get("SELECT 1 FROM audit_log WHERE action='phi.break_glass'"), 'break-glass override audited');
+
+  const comp = await s.call('GET', '/api/security/compliance');
+  assert.equal(comp.status, 200);
+  assert.ok(typeof comp.body.scorePct === 'number' && comp.body.checks.length >= 8);
+  assert.ok(comp.body.statutoryReturn.mfl_code && comp.body.statutoryReturn.metrics.registered_patients >= 1);
+
+  const port = (server.address() as any).port;
+  const badPct = await fetch(`http://127.0.0.1:${port}/%E0%A4%A`);
+  assert.equal(badPct.status, 400);
+  const badJson = await fetch(`http://127.0.0.1:${port}/api/tasks`, {
+    method: 'POST',
+    headers: { cookie: s.cookie, 'x-csrf-token': s.csrf, 'content-type': 'application/json' },
+    body: '{bad-json',
+  });
+  assert.equal(badJson.status, 400);
+
+  const doc = db.get<any>("SELECT id FROM staff WHERE role='Doctor' LIMIT 1")!;
+  const badDate = await s.call('POST', '/api/appointments', { patient_id: demoPatient(), staff_id: doc.id, starts_at: 'not-a-date' });
+  assert.equal(badDate.status, 422);
+  assert.equal(await verifyPassword('x', 'corrupt-hash'), false);
+  assert.equal(await verifyPassword('x', 'scrypt$NaN$1$1$00$00'), false);
+});
 test('audit log: append-only triggers and tamper detection (run last)', async () => {
   assert.ok(db.get<any>('SELECT COUNT(*) c FROM audit_log')!.c > 50); assert.deepEqual(verifyChain().ok, true);
   assert.throws(() => db.run("UPDATE audit_log SET outcome='ok' WHERE seq=1"), /append-only/); assert.throws(() => db.run('DELETE FROM audit_log WHERE seq=1'), /append-only/);

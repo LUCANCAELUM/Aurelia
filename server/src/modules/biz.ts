@@ -6,7 +6,11 @@ import { can } from '../rbac.ts';
 import { int, like, patientOr404 } from '../lib.ts';
 import { staffToday } from './insights.ts';
 
-const iso = (s: string) => new Date(s).toISOString();
+const iso = (s: string) => {
+  const ms = Date.parse(s);
+  if (!Number.isFinite(ms)) throw new HttpError(422, 'invalid_date', 'Invalid date/time format');
+  return new Date(ms).toISOString();
+};
 const money = (n: number) => Math.round(n * 100) / 100;
 
 // ======================= Finance =======================
@@ -56,7 +60,7 @@ POST('/api/finance/claims/:id/decision', 'fin:claims', (c) => {
   const cl = get('SELECT * FROM claims WHERE id=?', int(c.params.id)); if (!cl) throw new HttpError(404, 'not_found');
   const b = c.parse(z.object({ status: z.enum(['approved', 'rejected', 'paid']), reason: z.string().max(200).optional() }));
   if (b.status === 'rejected' && !b.reason) throw new HttpError(422, 'reason_required'); if (b.status === 'paid' && cl.status !== 'approved') throw new HttpError(409, 'invalid_transition', 'Only approved claims can be marked paid');
-  tx(() => { update('claims', cl.id, { status: b.status, reason: b.reason ?? null }); if (b.status === 'paid') { const i = get('SELECT * FROM invoices WHERE id=?', cl.invoice_id)!; const paid = money(Math.min(i.total, i.paid + cl.amount)); insert('payments', { invoice_id: i.id, amount: money(paid - i.paid), method: 'insurance', ref: `CLM${cl.id}`, at: now(), cashier: c.user!.name }); update('invoices', i.id, { paid, status: paid >= i.total - 0.001 ? 'paid' : 'partial' }); } });
+  tx(() => { update('claims', cl.id, { status: b.status, reason: b.reason ?? null }); if (b.status === 'paid') { const i = get('SELECT * FROM invoices WHERE id=?', cl.invoice_id); if (!i) throw new HttpError(404, 'invoice_not_found'); const paid = money(Math.min(i.total, i.paid + cl.amount)); insert('payments', { invoice_id: i.id, amount: money(paid - i.paid), method: 'insurance', ref: `CLM${cl.id}`, at: now(), cashier: c.user!.name }); update('invoices', i.id, { paid, status: paid >= i.total - 0.001 ? 'paid' : 'partial' }); } });
   audit(c.actor(), 'claim.decision', 'claim', cl.id, 'ok', b.status); return { ok: true };
 });
 POST('/api/finance/insurance/:id/verify', ['fin:claims', 'patients:write'] as any, (c) => {
