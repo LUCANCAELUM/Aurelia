@@ -116,6 +116,21 @@ GET('/api/dashboard', 'dashboard:view', (c) => {
 });
 
 // ---------------- Hospital Digital Twin ----------------
+const parseMapping = (raw: unknown) => {
+  if (typeof raw !== 'string' || !raw) return {};
+  try { const j = JSON.parse(raw); return j && typeof j === 'object' ? j : {}; } catch { return {}; }
+};
+const formatRenderMeta = (r: any) => r ? ({ ...r, mapping: parseMapping(r.mapping_json), mapping_json: undefined }) : null;
+const TWIN_META_COLS = 'id, label, filename, kind, mime, mode, opacity, scale, offset_x, offset_y, offset_z, rotation_deg, target_floor, mapping_json, size_bytes, sha256, active, uploaded_by, created_at';
+const mappingSchema = z.object({
+  zones: z.record(z.string().max(64), z.object({
+    floor: z.number().int().min(1).max(4).optional(),
+    x: z.number().min(-12).max(12).optional(),
+    z: z.number().min(-8).max(8).optional(),
+    scale: z.number().min(0.4).max(2).optional(),
+  })).optional(),
+}).optional();
+
 GET('/api/twin', 'twin:view', (c) => {
   audit(c.actor(), 'twin.view', 'twin', null);
   const wards = all('SELECT * FROM wards ORDER BY floor, id').map((w: any) => ({ ...w, beds: all('SELECT b.id, b.label, b.status, b.isolation, b.patient_id FROM beds b WHERE b.ward_id=? ORDER BY b.id', w.id).map((b: any) => { const v = b.patient_id ? get('SELECT * FROM vitals WHERE patient_id=? ORDER BY recorded_at DESC LIMIT 1', b.patient_id) : null; return { id: b.id, label: b.label, status: b.status, isolation: !!b.isolation, risk: v ? news2(v).level : null }; }) }));
@@ -124,19 +139,20 @@ GET('/api/twin', 'twin:view', (c) => {
     ...all("SELECT a.ward_id to_ward, a.admitted_at ts FROM admissions a WHERE a.source='ed' AND a.admitted_at>=?", since).map((a: any) => ({ from: 'ED', to: a.to_ward, ts: a.ts, kind: 'admission' })),
     ...all('SELECT t.at ts, b1.ward_id from_ward, b2.ward_id to_ward FROM transfers t JOIN beds b1 ON b1.id=t.from_bed JOIN beds b2 ON b2.id=t.to_bed WHERE t.at>=?', since).map((t: any) => ({ from: t.from_ward, to: t.to_ward, ts: t.ts, kind: 'transfer' })),
   ];
-  const activeRender = get('SELECT id, label, filename, kind, mime, mode, opacity, scale, size_bytes, sha256, uploaded_by, created_at FROM twin_renders WHERE active=1 ORDER BY id DESC LIMIT 1') ?? null;
+  const activeRender = formatRenderMeta(get(`SELECT ${TWIN_META_COLS} FROM twin_renders WHERE active=1 ORDER BY id DESC LIMIT 1`));
   return { wards, ed_rooms: all('SELECT id, name, type, visit_id FROM ed_rooms'), ed_waiting: get<any>("SELECT COUNT(*) n FROM ed_visits WHERE status IN ('waiting','triaged')").n, theatres: all('SELECT id, name, status, procedure_name, ends_at FROM theatres'), ambulances: all("SELECT id, callsign, eta_min, esi_est FROM ambulances WHERE status='en_route'"), moves, awaiting: get<any>("SELECT COUNT(*) n FROM ed_visits WHERE status='awaiting_admission'").n, active_render: activeRender };
 });
 
 GET('/api/twin/renders', 'twin:view', () => ({
-  renders: all('SELECT id, label, filename, kind, mime, mode, opacity, scale, size_bytes, sha256, active, uploaded_by, created_at FROM twin_renders ORDER BY active DESC, id DESC LIMIT 25'),
+  renders: all(`SELECT ${TWIN_META_COLS} FROM twin_renders ORDER BY active DESC, id DESC LIMIT 25`).map(formatRenderMeta),
 }));
 
 GET('/api/twin/render', 'twin:view', (c) => {
   const id = c.query.id ? Number(c.query.id) : 0;
+  if (c.query.id && (!Number.isInteger(id) || id < 1)) throw new HttpError(400, 'bad_id', 'Invalid render id');
   const r = id ? get('SELECT * FROM twin_renders WHERE id=?', id) : get('SELECT * FROM twin_renders WHERE active=1 ORDER BY id DESC LIMIT 1');
   if (!r) return { render: null };
-  return { render: r };
+  return { render: formatRenderMeta(r) };
 });
 
 route('POST', '/api/twin/render', { perm: 'twin:admin', maxBody: 12_000_000 }, (c) => {
@@ -146,15 +162,31 @@ route('POST', '/api/twin/render', { perm: 'twin:admin', maxBody: 12_000_000 }, (
     mime: z.string().trim().max(80).default('application/octet-stream'),
     mode: z.enum(['backdrop', 'overlay', 'focus']).default('backdrop'),
     opacity: z.number().min(0.15).max(1).default(0.85),
-    scale: z.number().min(0.5).max(2.5).default(1),
+    scale: z.number().min(0.3).max(3).default(1),
+    offset_x: z.number().min(-15).max(15).default(0),
+    offset_y: z.number().min(-10).max(10).default(0),
+    offset_z: z.number().min(-15).max(15).default(0),
+    rotation_deg: z.number().min(-180).max(180).default(0),
+    target_floor: z.number().int().min(0).max(4).default(0),
+    mapping: mappingSchema,
     data_base64: z.string().min(8).max(11_500_000),
   }));
   const ext = (b.filename.split('.').pop() || '').toLowerCase();
   const kind = ['png', 'jpg', 'jpeg', 'webp'].includes(ext) ? 'image' : ext === 'obj' ? 'obj' : ext === 'stl' ? 'stl' : ext === 'gltf' ? 'gltf' : ext === 'glb' ? 'glb' : null;
   if (!kind) throw new HttpError(422, 'unsupported_format', 'Upload a 3D hyper-render (.png, .jpg, .webp, .obj, .stl, .gltf, or .glb)');
   const cleanB64 = b.data_base64.replace(/^data:[^;]+;base64,/, '').replace(/\s+/g, '');
+  if (!/^[A-Za-z0-9+/=]+$/.test(cleanB64)) throw new HttpError(422, 'invalid_encoding', 'Render payload must be valid base64 data');
   const buf = Buffer.from(cleanB64, 'base64');
   if (!buf.length || buf.length > 8_500_000) throw new HttpError(422, 'invalid_size', 'Render asset must be non-empty and under 8.5 MB');
+  if (kind === 'gltf') {
+    let gltfJson: any;
+    try { gltfJson = JSON.parse(buf.toString('utf8')); } catch { throw new HttpError(422, 'invalid_gltf', 'Invalid .gltf JSON file'); }
+    const hasExtBuf = Array.isArray(gltfJson?.buffers) && gltfJson.buffers.some((x: any) => typeof x?.uri === 'string' && !x.uri.startsWith('data:'));
+    if (hasExtBuf) throw new HttpError(422, 'external_gltf_buffer', 'This .gltf references an external .bin file. Export as embedded .gltf or self-contained .glb');
+  }
+  if (kind === 'glb' && (buf.length < 12 || buf.toString('ascii', 0, 4) !== 'glTF')) {
+    throw new HttpError(422, 'invalid_glb', 'Invalid binary .glb header');
+  }
   const safeMime = kind === 'image'
     ? (ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg')
     : ext === 'gltf' ? 'model/gltf+json' : ext === 'glb' ? 'model/gltf-binary' : 'text/plain';
@@ -168,6 +200,12 @@ route('POST', '/api/twin/render', { perm: 'twin:admin', maxBody: 12_000_000 }, (
       mode: b.mode,
       opacity: b.opacity,
       scale: b.scale,
+      offset_x: b.offset_x,
+      offset_y: b.offset_y,
+      offset_z: b.offset_z,
+      rotation_deg: b.rotation_deg,
+      target_floor: b.target_floor,
+      mapping_json: JSON.stringify(b.mapping ?? {}),
       size_bytes: buf.length,
       sha256: sha256(cleanB64),
       data_base64: cleanB64,
@@ -182,13 +220,20 @@ route('POST', '/api/twin/render', { perm: 'twin:admin', maxBody: 12_000_000 }, (
 
 PATCH('/api/twin/render/:id', 'twin:admin', (c) => {
   const id = Number(c.params.id);
+  if (!Number.isInteger(id) || id < 1) throw new HttpError(400, 'bad_id', 'Invalid render id');
   const r = get('SELECT id FROM twin_renders WHERE id=?', id);
   if (!r) throw new HttpError(404, 'not_found');
   const b = c.parse(z.object({
     active: z.boolean().optional(),
     mode: z.enum(['backdrop', 'overlay', 'focus']).optional(),
     opacity: z.number().min(0.15).max(1).optional(),
-    scale: z.number().min(0.5).max(2.5).optional(),
+    scale: z.number().min(0.3).max(3).optional(),
+    offset_x: z.number().min(-15).max(15).optional(),
+    offset_y: z.number().min(-10).max(10).optional(),
+    offset_z: z.number().min(-15).max(15).optional(),
+    rotation_deg: z.number().min(-180).max(180).optional(),
+    target_floor: z.number().int().min(0).max(4).optional(),
+    mapping: mappingSchema,
     label: z.string().trim().min(2).max(100).optional(),
   }));
   tx(() => {
@@ -198,6 +243,12 @@ PATCH('/api/twin/render/:id', 'twin:admin', (c) => {
     if (b.mode !== undefined) row.mode = b.mode;
     if (b.opacity !== undefined) row.opacity = b.opacity;
     if (b.scale !== undefined) row.scale = b.scale;
+    if (b.offset_x !== undefined) row.offset_x = b.offset_x;
+    if (b.offset_y !== undefined) row.offset_y = b.offset_y;
+    if (b.offset_z !== undefined) row.offset_z = b.offset_z;
+    if (b.rotation_deg !== undefined) row.rotation_deg = b.rotation_deg;
+    if (b.target_floor !== undefined) row.target_floor = b.target_floor;
+    if (b.mapping !== undefined) row.mapping_json = JSON.stringify(b.mapping);
     if (b.label !== undefined) row.label = b.label;
     update('twin_renders', id, row);
   });
@@ -207,6 +258,7 @@ PATCH('/api/twin/render/:id', 'twin:admin', (c) => {
 
 DELETE('/api/twin/render/:id', 'twin:admin', (c) => {
   const id = Number(c.params.id);
+  if (!Number.isInteger(id) || id < 1) throw new HttpError(400, 'bad_id', 'Invalid render id');
   const r = get('SELECT id FROM twin_renders WHERE id=?', id);
   if (!r) throw new HttpError(404, 'not_found');
   run('DELETE FROM twin_renders WHERE id=?', id);

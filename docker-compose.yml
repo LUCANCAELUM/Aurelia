@@ -3,7 +3,7 @@
 services:
   aurelia:
     build: .
-    ports: ["8080:8080"]
+    ports: ["3000:3000"]
     environment:
       NODE_ENV: production
       SEED_DEMO: "true"                 # demo accounts + synthetic data; set "false" for real use

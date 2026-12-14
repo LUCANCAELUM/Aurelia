@@ -4,7 +4,10 @@ import { DEMO_PASSWORD } from './seed.ts';
 import { log } from './log.ts';
 
 export async function start(port = config.port, host = config.host) {
-  await ensureReady();
+  const ready = ensureReady();
+  ready.catch((err: any) => {
+    log('error', 'seed_failed', { err: err?.name, msg: String(err?.message || err).slice(0, 200) });
+  });
   const server = makeServer();
   server.on('clientError', (err: any, socket) => {
     if (err?.code === 'ECONNRESET' || !socket.writable) return;
@@ -14,6 +17,7 @@ export async function start(port = config.port, host = config.host) {
     log('error', 'server_error', { err: err?.name, msg: String(err?.message).slice(0, 200) });
   });
   await new Promise<void>((r) => server.listen(port, host, r));
+  void ready;
   return server;
 }
 const isMain = process.argv[1] && /index\.(ts|js)$/.test(process.argv[1]);

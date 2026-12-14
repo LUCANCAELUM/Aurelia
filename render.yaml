@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: aurelia-health-os
+    runtime: node
+    buildCommand: npm install --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/ping
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: SEED_DEMO
+        value: "true"
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: TRUST_PROXY
+        value: "true"
+      - key: DB_PATH
+        value: /tmp/aurelia.db
+      - key: DATA_ENCRYPTION_KEY
+        sync: false

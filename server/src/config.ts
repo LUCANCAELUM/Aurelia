@@ -1,10 +1,14 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { totalmem } from 'node:os';
 import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const e = process.env;
 const prod = e.NODE_ENV === 'production';
 const isVercel = Boolean(e.VERCEL || e.VERCEL_ENV || e.VERCEL_URL);
+const isRender = Boolean(e.RENDER || e.RENDER_EXTERNAL_URL || e.RENDER_SERVICE_ID);
+const isCloud = isVercel || isRender;
 const dbPath = e.DB_PATH || (isVercel ? '/tmp/aurelia.db' : 'data/aurelia.db');
 
 function loadKey(): Buffer {
@@ -39,9 +43,20 @@ function loadSessionKey(): Buffer {
   return createHash('sha256').update(dataKey).update('aurelia-session-v2').digest();
 }
 
+const lowMem = totalmem() < 1.5 * 1024 ** 3 || isCloud;
+const resolvedWebRoot = e.WEB_ROOT
+  ? resolve(e.WEB_ROOT)
+  : [
+      resolve('dist/web'),
+      fileURLToPath(new URL('../web', import.meta.url)),
+      fileURLToPath(new URL('../../dist/web', import.meta.url)),
+    ].find((d) => existsSync(d)) || resolve('dist/web');
+
 export const config = {
   prod,
   isVercel,
+  isRender,
+  isCloud,
   host: e.HOST || '0.0.0.0',
   port: Number(e.PORT || 3000),
   dbPath,
@@ -50,13 +65,13 @@ export const config = {
   seedDemo: e.SEED_DEMO ? e.SEED_DEMO === 'true' : true,
   sessionIdleMs: Number(e.SESSION_IDLE_MINUTES || 20) * 60_000,
   sessionAbsMs: Number(e.SESSION_ABSOLUTE_HOURS || 8) * 3_600_000,
-  cookieSecure: e.COOKIE_SECURE === 'true' || isVercel,
-  trustProxy: e.TRUST_PROXY === 'true' || isVercel,
-  scryptN: Number(e.SCRYPT_N || 65536),
+  cookieSecure: e.COOKIE_SECURE === 'true' || isCloud,
+  trustProxy: e.TRUST_PROXY === 'true' || isCloud,
+  scryptN: Number(e.SCRYPT_N || (lowMem ? 32768 : 65536)),
   aiProvider: e.AI_PROVIDER || 'demo',
   aiUrl: e.AI_API_URL || '',
   aiKey: e.AI_API_KEY || '',
   lockoutThreshold: 5,
   lockoutMs: 15 * 60_000,
-  webRoot: resolve(e.WEB_ROOT || 'dist/web'),
+  webRoot: resolvedWebRoot,
 };

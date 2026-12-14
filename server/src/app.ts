@@ -1,5 +1,5 @@
 import './db.ts';
-import { handle, makeServer } from './http.ts';
+import { handle, makeServer, setReadyHook } from './http.ts';
 import './modules/auth.ts';
 import './modules/patients.ts';
 import './modules/ops.ts';
@@ -24,5 +24,7 @@ export function ensureReady(): Promise<void> {
   }
   return readyPromise;
 }
+
+setReadyHook(ensureReady);
 
 export { handle, makeServer };

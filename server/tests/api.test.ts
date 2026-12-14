@@ -330,12 +330,49 @@ test('queue movement tracker, facility login metadata, government compliance, an
   const objB64 = Buffer.from('v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n', 'utf8').toString('base64');
   const docDeniedRender = await facClient.call('POST', '/api/twin/render', { label: 'Unauth', filename: 'x.obj', data_base64: objB64 });
   assert.equal(docDeniedRender.status, 403, 'clinicians cannot upload 3D hyper-renders');
-  const upRender = await ha.call('POST', '/api/twin/render', { label: 'Hospital Admin Campus OBJ', filename: 'campus.obj', mode: 'backdrop', opacity: 0.8, scale: 1, data_base64: objB64 });
+  const upRender = await ha.call('POST', '/api/twin/render', {
+    label: 'Hospital Admin Campus OBJ',
+    filename: 'campus.obj',
+    mode: 'backdrop',
+    opacity: 0.8,
+    scale: 1.15,
+    offset_x: 1.5,
+    offset_y: -0.5,
+    offset_z: 2.0,
+    rotation_deg: 45,
+    target_floor: 2,
+    mapping: { zones: { ed: { floor: 1, x: -3.5, z: 2.0, scale: 1.1 } } },
+    data_base64: objB64,
+  });
   assert.equal(upRender.status, 200);
   const twinWithRender = await facClient.call('GET', '/api/twin');
   assert.equal(twinWithRender.status, 200);
   assert.equal(twinWithRender.body.active_render.label, 'Hospital Admin Campus OBJ');
-  assert.equal((await s.call('PATCH', `/api/twin/render/${upRender.body.id}`, { mode: 'overlay', opacity: 0.6 })).status, 200);
+  assert.equal(twinWithRender.body.active_render.offset_x, 1.5);
+  assert.equal(twinWithRender.body.active_render.rotation_deg, 45);
+  assert.equal(twinWithRender.body.active_render.target_floor, 2);
+  assert.equal(twinWithRender.body.active_render.mapping?.zones?.ed?.x, -3.5);
+  assert.equal((await s.call('PATCH', `/api/twin/render/${upRender.body.id}`, {
+    mode: 'overlay',
+    opacity: 0.6,
+    rotation_deg: -30,
+    mapping: { zones: { theatres: { floor: 3, x: 4, z: -2 } } },
+  })).status, 200);
+  const twinPatched = await facClient.call('GET', '/api/twin');
+  assert.equal(twinPatched.body.active_render.mode, 'overlay');
+  assert.equal(twinPatched.body.active_render.rotation_deg, -30);
+  assert.equal(twinPatched.body.active_render.mapping?.zones?.theatres?.floor, 3);
+  assert.equal((await ha.call('PATCH', '/api/twin/render/abc', { mode: 'overlay' })).status, 400);
+  assert.equal((await ha.call('POST', '/api/twin/render', {
+    label: 'Bad GLB',
+    filename: 'bad.glb',
+    data_base64: Buffer.from('NOT_A_GLB_HEADER_1234', 'utf8').toString('base64'),
+  })).status, 422);
+  assert.equal((await ha.call('POST', '/api/twin/render', {
+    label: 'External GLTF',
+    filename: 'ext.gltf',
+    data_base64: Buffer.from(JSON.stringify({ asset: { version: '2.0' }, buffers: [{ uri: 'scene.bin', byteLength: 16 }] }), 'utf8').toString('base64'),
+  })).status, 422);
   assert.equal((await s.call('DELETE', `/api/twin/render/${upRender.body.id}`)).status, 200);
 
   const badPct = await fetch(`http://127.0.0.1:${port}/%E0%A4%A`);

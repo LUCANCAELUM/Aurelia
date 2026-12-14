@@ -80,7 +80,8 @@ const ED_COMPLAINTS: [string, number][] = [['Chest pain radiating to left arm', 
 
 export async function seedDemo() {
   if (get('SELECT 1 FROM users LIMIT 1')) return;
-  const hashes = await Promise.all(ACCOUNTS.map(() => hashPassword(DEMO_PASSWORD)));
+  const hashes: string[] = [];
+  for (let i = 0; i < ACCOUNTS.length; i++) hashes.push(await hashPassword(DEMO_PASSWORD));
   tx(() => {
     let pn = 0;
     // ---------- staff & users ----------

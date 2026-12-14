@@ -24,6 +24,8 @@ export interface Ctx {
 type Handler = (c: Ctx) => unknown | Promise<unknown>;
 interface Route { method: string; re: RegExp; keys: string[]; perm?: Perm | Perm[]; open?: boolean; csrfExempt?: boolean; maxBody?: number; h: Handler }
 const routes: Route[] = [];
+let readyHook: (() => Promise<void>) | null = null;
+export const setReadyHook = (fn: () => Promise<void>) => { readyHook = fn; };
 
 export const route = (method: string, path: string, opts: { perm?: Perm | Perm[]; open?: boolean; csrfExempt?: boolean; maxBody?: number }, h: Handler) => {
   const keys: string[] = [];
@@ -152,9 +154,21 @@ function send(res: ServerResponse, status: number, body: unknown, extra: Record<
 
 async function readBody(req: IncomingMessage, limit = 1_000_000): Promise<any> {
   if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method || '')) return undefined;
+  const alreadyEnded = req.readableEnded;
   const chunks: Buffer[] = []; let n = 0;
-  for await (const c of req) { n += c.length; if (n > limit) throw new HttpError(413, 'payload_too_large'); chunks.push(c as Buffer); }
-  if (!n) return {};
+  if (!alreadyEnded) {
+    for await (const c of req) { n += c.length; if (n > limit) throw new HttpError(413, 'payload_too_large'); chunks.push(c as Buffer); }
+  }
+  if (!n) {
+    const pre = alreadyEnded ? (req as any).body : undefined;
+    if (pre !== undefined && pre !== null && pre !== '') {
+      if (!String(req.headers['content-type'] || '').includes('application/json')) throw new HttpError(415, 'json_required');
+      if (typeof pre === 'string') { try { return JSON.parse(pre); } catch { throw new HttpError(400, 'invalid_json'); } }
+      if (Buffer.isBuffer(pre)) { try { return JSON.parse(pre.toString('utf8')); } catch { throw new HttpError(400, 'invalid_json'); } }
+      return pre;
+    }
+    return {};
+  }
   if (!String(req.headers['content-type'] || '').includes('application/json')) throw new HttpError(415, 'json_required');
   try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw new HttpError(400, 'invalid_json'); }
 }
@@ -185,6 +199,7 @@ export async function handle(req: IncomingMessage, res: ServerResponse) {
   try {
     if (!url.pathname.startsWith('/api/')) return await serveStatic(url, res);
     if (rateLimited(`api:${ip}`, 600, 60_000)) throw new HttpError(429, 'rate_limited');
+    if (url.pathname !== '/api/ping' && readyHook) await readyHook();
     const match = routes.map((r) => ({ r, m: r.method === req.method ? r.re.exec(url.pathname) : null })).find((x) => x.m);
     if (!match) throw new HttpError(404, 'not_found');
     const { r, m } = match;
