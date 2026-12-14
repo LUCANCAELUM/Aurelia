@@ -8,7 +8,7 @@ export const ROLE_LABELS: Record<Role, string> = {
 
 // Fine-grained permissions. The server enforces these on every route; the UI only mirrors them for navigation.
 const ALL = [
-  'dashboard:view', 'radar:view', 'twin:view', 'analytics:view', 'search:use', 'assistant:use',
+  'dashboard:view', 'radar:view', 'twin:view', 'twin:admin', 'analytics:view', 'search:use', 'assistant:use',
   'patients:read', 'patients:write', 'emr:read', 'emr:write', 'emr:sign', 'ai:clinical',
   'ed:read', 'ed:write', 'beds:read', 'beds:write', 'discharge:rw', 'handover:rw',
   'lab:read', 'lab:order', 'lab:process', 'lab:verify', 'rad:read', 'rad:order', 'rad:report',
@@ -21,7 +21,7 @@ export type Perm = (typeof ALL)[number];
 const clinicalRead: Perm[] = ['patients:read', 'emr:read', 'ed:read', 'beds:read', 'lab:read', 'rad:read', 'pharm:read', 'appt:read'];
 export const ROLE_PERMS: Record<Role, readonly Perm[]> = {
   super_admin: ALL,
-  hospital_admin: ['dashboard:view', 'radar:view', 'twin:view', 'analytics:view', 'search:use', 'assistant:use', 'patients:read', 'ed:read', 'beds:read', 'beds:write', 'discharge:rw', 'handover:rw', 'lab:read', 'rad:read', 'pharm:read', 'fin:read', 'hr:read', 'hr:write', 'appt:read', 'appt:write', 'security:view'],
+  hospital_admin: ['dashboard:view', 'radar:view', 'twin:view', 'twin:admin', 'analytics:view', 'search:use', 'assistant:use', 'patients:read', 'ed:read', 'beds:read', 'beds:write', 'discharge:rw', 'handover:rw', 'lab:read', 'rad:read', 'pharm:read', 'fin:read', 'hr:read', 'hr:write', 'appt:read', 'appt:write', 'security:view'],
   medical_director: ['dashboard:view', 'radar:view', 'twin:view', 'analytics:view', 'search:use', 'assistant:use', ...clinicalRead, 'ai:clinical', 'discharge:rw', 'handover:rw', 'hr:read', 'security:view', 'fin:read'],
   doctor: ['dashboard:view', 'twin:view', 'search:use', 'assistant:use', ...clinicalRead, 'patients:write', 'emr:write', 'emr:sign', 'ai:clinical', 'ed:write', 'beds:write', 'discharge:rw', 'handover:rw', 'lab:order', 'rad:order', 'pharm:prescribe', 'appt:write', 'radar:view'],
   nurse: ['dashboard:view', 'twin:view', 'search:use', 'assistant:use', ...clinicalRead, 'patients:write', 'emr:write', 'ai:clinical', 'ed:write', 'beds:write', 'discharge:rw', 'handover:rw', 'lab:process', 'appt:write'],

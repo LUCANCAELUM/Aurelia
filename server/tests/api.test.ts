@@ -294,6 +294,29 @@ test('queue movement tracker, facility login metadata, government compliance, an
   assert.ok(comp.body.statutoryReturn.mfl_code && comp.body.statutoryReturn.metrics.registered_patients >= 1);
 
   const port = (server.address() as any).port;
+  const bearerRes = await fetch(`http://127.0.0.1:${port}/api/analytics/facilities?range=30`, {
+    headers: { authorization: `Bearer ${facLogin.body.sessionToken || ''}` },
+  });
+  // doctor does not have analytics:view -> 403, proving Bearer auth authenticated the doctor session without cookie!
+  assert.equal(bearerRes.status, 403);
+
+  const facStats = await s.call('GET', '/api/analytics/facilities?range=30');
+  assert.equal(facStats.status, 200);
+  assert.equal(facStats.body.branches.length, 3);
+  assert.ok(typeof facStats.body.totals.outpatient_total === 'number' && typeof facStats.body.totals.ed_visits === 'number');
+
+  const ha = await login('hospadmin');
+  const objB64 = Buffer.from('v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n', 'utf8').toString('base64');
+  const docDeniedRender = await facClient.call('POST', '/api/twin/render', { label: 'Unauth', filename: 'x.obj', data_base64: objB64 });
+  assert.equal(docDeniedRender.status, 403, 'clinicians cannot upload 3D hyper-renders');
+  const upRender = await ha.call('POST', '/api/twin/render', { label: 'Hospital Admin Campus OBJ', filename: 'campus.obj', mode: 'backdrop', opacity: 0.8, scale: 1, data_base64: objB64 });
+  assert.equal(upRender.status, 200);
+  const twinWithRender = await facClient.call('GET', '/api/twin');
+  assert.equal(twinWithRender.status, 200);
+  assert.equal(twinWithRender.body.active_render.label, 'Hospital Admin Campus OBJ');
+  assert.equal((await s.call('PATCH', `/api/twin/render/${upRender.body.id}`, { mode: 'overlay', opacity: 0.6 })).status, 200);
+  assert.equal((await s.call('DELETE', `/api/twin/render/${upRender.body.id}`)).status, 200);
+
   const badPct = await fetch(`http://127.0.0.1:${port}/%E0%A4%A`);
   assert.equal(badPct.status, 400);
   const badJson = await fetch(`http://127.0.0.1:${port}/api/tasks`, {

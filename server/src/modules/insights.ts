@@ -1,7 +1,8 @@
 import { z } from 'zod';
-import { GET, POST, HttpError } from '../http.ts';
-import { all, get, now } from '../db.ts';
+import { GET, POST, PATCH, DELETE, route, HttpError } from '../http.ts';
+import { all, get, run, insert, update, tx, now } from '../db.ts';
 import { audit } from '../audit.ts';
+import { sha256 } from '../crypto.ts';
 import { can } from '../rbac.ts';
 import { minutesSince } from '../lib.ts';
 import { news2 } from '../knowledge.ts';
@@ -123,7 +124,94 @@ GET('/api/twin', 'twin:view', (c) => {
     ...all("SELECT a.ward_id to_ward, a.admitted_at ts FROM admissions a WHERE a.source='ed' AND a.admitted_at>=?", since).map((a: any) => ({ from: 'ED', to: a.to_ward, ts: a.ts, kind: 'admission' })),
     ...all('SELECT t.at ts, b1.ward_id from_ward, b2.ward_id to_ward FROM transfers t JOIN beds b1 ON b1.id=t.from_bed JOIN beds b2 ON b2.id=t.to_bed WHERE t.at>=?', since).map((t: any) => ({ from: t.from_ward, to: t.to_ward, ts: t.ts, kind: 'transfer' })),
   ];
-  return { wards, ed_rooms: all('SELECT id, name, type, visit_id FROM ed_rooms'), ed_waiting: get<any>("SELECT COUNT(*) n FROM ed_visits WHERE status IN ('waiting','triaged')").n, theatres: all('SELECT id, name, status, procedure_name, ends_at FROM theatres'), ambulances: all("SELECT id, callsign, eta_min, esi_est FROM ambulances WHERE status='en_route'"), moves, awaiting: get<any>("SELECT COUNT(*) n FROM ed_visits WHERE status='awaiting_admission'").n };
+  const activeRender = get('SELECT id, label, filename, kind, mime, mode, opacity, scale, size_bytes, sha256, uploaded_by, created_at FROM twin_renders WHERE active=1 ORDER BY id DESC LIMIT 1') ?? null;
+  return { wards, ed_rooms: all('SELECT id, name, type, visit_id FROM ed_rooms'), ed_waiting: get<any>("SELECT COUNT(*) n FROM ed_visits WHERE status IN ('waiting','triaged')").n, theatres: all('SELECT id, name, status, procedure_name, ends_at FROM theatres'), ambulances: all("SELECT id, callsign, eta_min, esi_est FROM ambulances WHERE status='en_route'"), moves, awaiting: get<any>("SELECT COUNT(*) n FROM ed_visits WHERE status='awaiting_admission'").n, active_render: activeRender };
+});
+
+GET('/api/twin/renders', 'twin:view', () => ({
+  renders: all('SELECT id, label, filename, kind, mime, mode, opacity, scale, size_bytes, sha256, active, uploaded_by, created_at FROM twin_renders ORDER BY active DESC, id DESC LIMIT 25'),
+}));
+
+GET('/api/twin/render', 'twin:view', (c) => {
+  const id = c.query.id ? Number(c.query.id) : 0;
+  const r = id ? get('SELECT * FROM twin_renders WHERE id=?', id) : get('SELECT * FROM twin_renders WHERE active=1 ORDER BY id DESC LIMIT 1');
+  if (!r) return { render: null };
+  return { render: r };
+});
+
+route('POST', '/api/twin/render', { perm: 'twin:admin', maxBody: 12_000_000 }, (c) => {
+  const b = c.parse(z.object({
+    label: z.string().trim().min(2).max(100),
+    filename: z.string().trim().min(3).max(140),
+    mime: z.string().trim().max(80).default('application/octet-stream'),
+    mode: z.enum(['backdrop', 'overlay', 'focus']).default('backdrop'),
+    opacity: z.number().min(0.15).max(1).default(0.85),
+    scale: z.number().min(0.5).max(2.5).default(1),
+    data_base64: z.string().min(8).max(11_500_000),
+  }));
+  const ext = (b.filename.split('.').pop() || '').toLowerCase();
+  const kind = ['png', 'jpg', 'jpeg', 'webp'].includes(ext) ? 'image' : ext === 'obj' ? 'obj' : ext === 'stl' ? 'stl' : ext === 'gltf' ? 'gltf' : ext === 'glb' ? 'glb' : null;
+  if (!kind) throw new HttpError(422, 'unsupported_format', 'Upload a 3D hyper-render (.png, .jpg, .webp, .obj, .stl, .gltf, or .glb)');
+  const cleanB64 = b.data_base64.replace(/^data:[^;]+;base64,/, '').replace(/\s+/g, '');
+  const buf = Buffer.from(cleanB64, 'base64');
+  if (!buf.length || buf.length > 8_500_000) throw new HttpError(422, 'invalid_size', 'Render asset must be non-empty and under 8.5 MB');
+  const safeMime = kind === 'image'
+    ? (ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg')
+    : ext === 'gltf' ? 'model/gltf+json' : ext === 'glb' ? 'model/gltf-binary' : 'text/plain';
+  const id = tx(() => {
+    run('UPDATE twin_renders SET active=0');
+    return insert('twin_renders', {
+      label: b.label,
+      filename: b.filename,
+      kind,
+      mime: safeMime,
+      mode: b.mode,
+      opacity: b.opacity,
+      scale: b.scale,
+      size_bytes: buf.length,
+      sha256: sha256(cleanB64),
+      data_base64: cleanB64,
+      active: 1,
+      uploaded_by: c.user!.name,
+      created_at: now(),
+    });
+  });
+  audit(c.actor(), 'twin.render.upload', 'twin_render', id, 'ok', `kind=${kind};bytes=${buf.length}`);
+  return { id, kind, size_bytes: buf.length };
+});
+
+PATCH('/api/twin/render/:id', 'twin:admin', (c) => {
+  const id = Number(c.params.id);
+  const r = get('SELECT id FROM twin_renders WHERE id=?', id);
+  if (!r) throw new HttpError(404, 'not_found');
+  const b = c.parse(z.object({
+    active: z.boolean().optional(),
+    mode: z.enum(['backdrop', 'overlay', 'focus']).optional(),
+    opacity: z.number().min(0.15).max(1).optional(),
+    scale: z.number().min(0.5).max(2.5).optional(),
+    label: z.string().trim().min(2).max(100).optional(),
+  }));
+  tx(() => {
+    if (b.active === true) run('UPDATE twin_renders SET active=0');
+    const row: Record<string, any> = {};
+    if (b.active !== undefined) row.active = b.active ? 1 : 0;
+    if (b.mode !== undefined) row.mode = b.mode;
+    if (b.opacity !== undefined) row.opacity = b.opacity;
+    if (b.scale !== undefined) row.scale = b.scale;
+    if (b.label !== undefined) row.label = b.label;
+    update('twin_renders', id, row);
+  });
+  audit(c.actor(), 'twin.render.update', 'twin_render', id);
+  return { ok: true };
+});
+
+DELETE('/api/twin/render/:id', 'twin:admin', (c) => {
+  const id = Number(c.params.id);
+  const r = get('SELECT id FROM twin_renders WHERE id=?', id);
+  if (!r) throw new HttpError(404, 'not_found');
+  run('DELETE FROM twin_renders WHERE id=?', id);
+  audit(c.actor(), 'twin.render.delete', 'twin_render', id);
+  return { ok: true };
 });
 
 // ---------------- Analytics ----------------
@@ -144,6 +232,89 @@ GET('/api/analytics', 'analytics:view', (c) => {
     ward_utilisation: all("SELECT w.name, ROUND(100.0*SUM(b.status='occupied')/COUNT(*)) pct FROM wards w JOIN beds b ON b.ward_id=w.id GROUP BY w.id"),
     efficiency: { door_to_doctor_median_min: dtd.length ? Math.round(dtd[Math.floor(dtd.length / 2)]) : null, lab_tat: lab, claim_approval_rate_pct: claims.n ? Math.round((claims.ok / claims.n) * 100) : null, avg_occupancy_pct: Math.round(m.reduce((s: number, x: any) => s + x.occupancy, 0) / (m.length || 1)), overtime_hours: Math.round(m.reduce((s: number, x: any) => s + x.overtime_hours, 0)) },
     note: 'DEMONSTRATION DATA — synthetic history; forecasts are statistical projections, not clinical or financial advice.',
+  };
+});
+
+GET('/api/analytics/facilities', 'analytics:view', (c) => {
+  audit(c.actor(), 'analytics.facilities', 'analytics', null);
+  const range = [7, 30, 90].includes(Number(c.query.range)) ? Number(c.query.range) : 30;
+  const since = new Date(Date.now() - range * 86400_000).toISOString();
+
+  // Live SQLite baseline counts across campus units/departments
+  const apptsAll = all(`SELECT a.status, a.department, a.starts_at FROM appointments a WHERE a.starts_at>=?`, since);
+  const waitlistAll = all(`SELECT department, priority FROM waiting_list`);
+  const edAll = all(`SELECT status, esi, arrived_at, seen_at, complaint FROM ed_visits`);
+  const wardsAll = all(`SELECT w.id, w.name, w.department, w.type, (SELECT COUNT(*) FROM beds b WHERE b.ward_id=w.id) total_beds, (SELECT COUNT(*) FROM beds b WHERE b.ward_id=w.id AND b.status='occupied') occ_beds FROM wards w`);
+
+  const dtdMins = (rows: any[]) => {
+    const xs = rows.filter((v) => v.seen_at && v.arrived_at).map((v) => Math.max(0, (Date.parse(v.seen_at) - Date.parse(v.arrived_at)) / 60000)).sort((a, b) => a - b);
+    return xs.length ? Math.round(xs[Math.floor(xs.length / 2)]) : 0;
+  };
+
+  // Partition hospital data accurately by wing/department scope + facility registry
+  const mchDepts = new Set(['Maternity', 'Obstetrics', 'Paediatrics', 'Pediatrics']);
+  const opDepts = new Set(['Outpatient', 'General Medicine', 'Dermatology', 'Ophthalmology', 'Orthopaedics', 'ENT', 'Dental']);
+
+  const mainAppts = apptsAll.filter((a: any) => !mchDepts.has(a.department) && !opDepts.has(a.department));
+  const westAppts = apptsAll.filter((a: any) => opDepts.has(a.department));
+  const mchAppts = apptsAll.filter((a: any) => mchDepts.has(a.department));
+
+  const mainWards = wardsAll.filter((w: any) => !mchDepts.has(w.department));
+  const mchWards = wardsAll.filter((w: any) => mchDepts.has(w.department));
+
+  const mchEd = edAll.filter((e: any) => /pregnan|birth|paed|child|infant|labour/i.test(e.complaint || ''));
+  const westEd = edAll.filter((e: any) => (e.esi ?? 3) >= 4);
+  const mainEd = edAll.filter((e: any) => !mchEd.includes(e) && !westEd.includes(e));
+
+  const summarize = (
+    code: string, name: string, branch: string, mflCode: string, tier: string,
+    appts: any[], eds: any[], wards: any[], waitDepts: (d: string) => boolean,
+  ) => {
+    const totBeds = wards.reduce((s, w) => s + w.total_beds, 0);
+    const occBeds = wards.reduce((s, w) => s + w.occ_beds, 0);
+    const edActive = eds.filter((e) => !['discharged', 'admitted'].includes(e.status));
+    return {
+      code,
+      name,
+      branch,
+      mfl_code: mflCode,
+      tier,
+      outpatient_total: appts.length,
+      outpatient_completed: appts.filter((a) => a.status === 'completed').length,
+      outpatient_checked_in: appts.filter((a) => a.status === 'checked_in').length,
+      outpatient_waitlist: waitlistAll.filter((w: any) => waitDepts(w.department)).length,
+      ed_visits: eds.length,
+      ed_active: edActive.length,
+      ed_waiting: edActive.filter((e) => ['waiting', 'triaged'].includes(e.status)).length,
+      ed_high_acuity: eds.filter((e) => e.esi && e.esi <= 2).length,
+      ed_door_to_doc_min: dtdMins(eds),
+      beds_total: totBeds,
+      beds_occupied: occBeds,
+      occupancy_pct: totBeds ? Math.round((occBeds / totBeds) * 100) : 0,
+    };
+  };
+
+  const branches = [
+    summarize('AURELIA-MAIN', 'Aurelia Flagship Referral Hospital', 'Main Campus', 'MFL-13084', 'Level 5 · Referral', mainAppts, mainEd, mainWards, (d) => !mchDepts.has(d) && !opDepts.has(d)),
+    summarize('AURELIA-WEST', 'Aurelia Westlands Outpatient & Day Surgery', 'Outpatient Annex', 'MFL-18421', 'Level 4 · Day Surgery', westAppts, westEd, [], (d) => opDepts.has(d)),
+    summarize('AURELIA-MCH', 'Aurelia Maternal & Child Wing', 'Maternal & Child Wing', 'MFL-15209', 'Level 4 · Specialist', mchAppts, mchEd, mchWards, (d) => mchDepts.has(d)),
+  ];
+
+  const totals = {
+    outpatient_total: apptsAll.length,
+    outpatient_completed: apptsAll.filter((a: any) => a.status === 'completed').length,
+    ed_visits: edAll.length,
+    ed_active: edAll.filter((e: any) => !['discharged', 'admitted'].includes(e.status)).length,
+    ed_door_to_doc_min: dtdMins(edAll),
+    waitlist_total: waitlistAll.length,
+  };
+
+  return {
+    range,
+    totals,
+    branches,
+    by_department: all(`SELECT department, COUNT(*) total, SUM(status='completed') completed, SUM(status='checked_in') checked_in FROM appointments WHERE starts_at>=? GROUP BY department ORDER BY total DESC`, since),
+    note: 'Branch breakdown partitions live SQLite hospital records by clinical service line and facility code (single-node database).',
   };
 });
 export { alerts, bedStats, staffToday, radar };

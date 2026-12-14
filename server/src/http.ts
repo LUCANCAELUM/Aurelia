@@ -22,10 +22,10 @@ export interface Ctx {
   setCookie?: string[];
 }
 type Handler = (c: Ctx) => unknown | Promise<unknown>;
-interface Route { method: string; re: RegExp; keys: string[]; perm?: Perm | Perm[]; open?: boolean; csrfExempt?: boolean; h: Handler }
+interface Route { method: string; re: RegExp; keys: string[]; perm?: Perm | Perm[]; open?: boolean; csrfExempt?: boolean; maxBody?: number; h: Handler }
 const routes: Route[] = [];
 
-export const route = (method: string, path: string, opts: { perm?: Perm | Perm[]; open?: boolean; csrfExempt?: boolean }, h: Handler) => {
+export const route = (method: string, path: string, opts: { perm?: Perm | Perm[]; open?: boolean; csrfExempt?: boolean; maxBody?: number }, h: Handler) => {
   const keys: string[] = [];
   const re = new RegExp('^' + path.replace(/:([a-z_]+)/gi, (_, k) => { keys.push(k); return '([^/]+)'; }) + '$');
   routes.push({ method, re, keys, h, ...opts });
@@ -59,9 +59,12 @@ export function loadSession(token: string | undefined): { user: User; sessionId:
   return { sessionId: id, csrf: s.csrf, user: { id: s.user_id, username: s.username, name: s.name, role: s.role, patient_id: s.patient_id, department: s.department } };
 }
 export const isHttpsReq = (req?: IncomingMessage) =>
-  config.cookieSecure || String(req?.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https';
+  config.cookieSecure ||
+  String(req?.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https' ||
+  String(req?.headers.origin || '').startsWith('https://') ||
+  String(req?.headers.referer || '').startsWith('https://');
 export const cookieHeader = (token: string, maxAgeS: number, isHttps = config.cookieSecure) =>
-  `au_session=${token}; HttpOnly; SameSite=${isHttps ? 'None; Secure' : 'Lax'}; Path=/; Max-Age=${maxAgeS}`;
+  `au_session=${token}; HttpOnly; SameSite=${isHttps ? 'None; Secure; Partitioned' : 'Lax'}; Path=/; Max-Age=${maxAgeS}`;
 const parseCookies = (h?: string) => Object.fromEntries((h ?? '').split(';').map((x) => x.trim().split('=')).filter((p) => p[0]).map(([k, ...v]) => [k, v.join('=')]));
 
 const securityHeaders: Record<string, string> = {
@@ -129,7 +132,8 @@ export async function handle(req: IncomingMessage, res: ServerResponse) {
     const match = routes.map((r) => ({ r, m: r.method === req.method ? r.re.exec(url.pathname) : null })).find((x) => x.m);
     if (!match) throw new HttpError(404, 'not_found');
     const { r, m } = match;
-    const ses = loadSession(parseCookies(req.headers.cookie).au_session);
+    const bearer = String(req.headers.authorization || '').match(/^Bearer\s+(.+)$/i)?.[1]?.trim();
+    const ses = loadSession(parseCookies(req.headers.cookie).au_session) ?? loadSession(bearer);
     user = ses?.user ?? null;
     const params: Record<string, string> = {};
     for (let i = 0; i < r.keys.length; i++) {
@@ -158,7 +162,7 @@ export async function handle(req: IncomingMessage, res: ServerResponse) {
         if (!need.some((p) => can(user!.role, p))) { audit(ctx.actor(), 'authz.denied', 'route', `${req.method} ${url.pathname}`, 'denied'); throw new HttpError(403, 'forbidden', 'Your role does not permit this action'); }
       }
     }
-    ctx.body = await readBody(req);
+    ctx.body = await readBody(req, r.maxBody);
     const out = await r.h(ctx);
     if (res.writableEnded || res.headersSent) return;
     send(res, status = 200, out ?? { ok: true }, { 'Cache-Control': 'no-store', ...(ctx.setCookie ? { 'Set-Cookie': ctx.setCookie } : {}) });

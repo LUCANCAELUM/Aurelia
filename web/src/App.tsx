@@ -6,7 +6,7 @@ import {
   LuSparkles, LuMenu, LuUserRound, LuSend, LuKeyRound, LuHeartPulse, LuEye, LuEyeOff,
   LuBuilding2, LuArrowRight, LuRotateCcw, LuTriangleAlert,
 } from 'react-icons/lu';
-import { get, post, setCsrf, errMsg } from './lib/api';
+import { get, post, setAuth, clearAuth, errMsg } from './lib/api';
 import { AuthCtx, useToasts, toast, type User } from './lib/hooks';
 import { Logo3D, StarField, morphLogo } from './Logo';
 import { Badge, Btn, Drawer, FormModal, Modal, AiTag, Table } from './ui';
@@ -62,15 +62,16 @@ export function App() {
   const [theme, setTheme] = useState(() => { try { return localStorage.getItem('au-theme') || 'light'; } catch { return 'light'; } });
   const [must, setMust] = useState(false), [idleMin, setIdleMin] = useState(20);
   useEffect(() => { document.documentElement.dataset.theme = theme; try { localStorage.setItem('au-theme', theme); } catch {} }, [theme]);
-  useEffect(() => { get('/api/auth/me').then((r) => { setCsrf(r.csrf); setUser(r.user); setIdleMin(r.idleMinutes ?? 20); }).catch(() => {}).finally(() => setChecked(true)); }, []);
+  useEffect(() => { get('/api/auth/me').then((r) => { setAuth(r.csrf); setUser(r.user); setIdleMin(r.idleMinutes ?? 20); }).catch(() => { clearAuth(); }).finally(() => setChecked(true)); }, []);
   useEffect(() => { if (!bootDone || !checked) return; setPhase(user ? 'app' : 'login'); }, [bootDone, checked, user]);
-  useEffect(() => { const f = () => { setUser(null); setCsrf(''); }; window.addEventListener('au-unauth', f); return () => window.removeEventListener('au-unauth', f); }, []);
+  useEffect(() => { const f = () => { clearAuth(); setUser(null); }; window.addEventListener('au-unauth', f); return () => window.removeEventListener('au-unauth', f); }, []);
   const finishBoot = useCallback(() => { sessionStorage.setItem('au-boot', '1'); setBootDone(true); }, []);
+  const handleLogout = useCallback(async () => { try { await post('/api/auth/logout'); } catch {} clearAuth(); setUser(null); }, []);
   const toasts = useToasts();
   return <ErrorBoundary onRecover={() => { location.hash = ''; }}>
     {phase === 'boot' && <Boot onDone={finishBoot} />}
-    {phase === 'login' && <Login theme={theme} setTheme={setTheme} onLogin={(r) => { setCsrf(r.csrf); setUser(r.user); setMust(!!r.mustChangePassword); setIdleMin(20); location.hash = ''; }} />}
-    {phase === 'app' && user && <Shell user={user} theme={theme} setTheme={setTheme} idleMin={idleMin} forceChange={must} onLogout={async () => { try { await post('/api/auth/logout'); } catch {} setCsrf(''); setUser(null); }} />}
+    {phase === 'login' && <Login theme={theme} setTheme={setTheme} onLogin={(r) => { setAuth(r.csrf, r.sessionToken); setUser(r.user); setMust(!!r.mustChangePassword); setIdleMin(20); location.hash = ''; }} />}
+    {phase === 'app' && user && <Shell user={user} theme={theme} setTheme={setTheme} idleMin={idleMin} forceChange={must} onLogout={handleLogout} />}
     <div className="toasts" aria-live="polite">{toasts.map((t) => <div key={t.id} className={`toast ${t.tone}`}>{t.msg}</div>)}</div>
   </ErrorBoundary>;
 }
@@ -252,7 +253,9 @@ function Shell({ user, theme, setTheme, idleMin, onLogout, forceChange }: { user
     return () => { ev.forEach((e) => removeEventListener(e, bump)); clearInterval(t); };
   }, [idleMin, onLogout]);
   const go = useCallback((r: string) => { location.hash = '/' + r; setMenu(false); }, []);
-  const cur = route.id === 'patient' ? { comp: Patient360, id: 'patients', label: 'Patient 360°' } : items.flatMap((g) => g.items).find((i) => i.id === route.id) ?? (items.flatMap((g) => g.items).find((i) => i.id === first));
+  const cur = route.id === 'patient' ? { comp: Patient360, id: 'patients', label: 'Patients' } : items.flatMap((g) => g.items).find((i) => i.id === route.id) ?? (items.flatMap((g) => g.items).find((i) => i.id === first));
+  const curGroup = items.find((g) => g.items.some((i) => i.id === cur?.id));
+  const hasSub = !!route.arg && (route.id === 'patient' || route.id === 'workspace' || route.id === 'analytics');
   const Page: any = cur?.comp;
   return <AuthCtx.Provider value={{ user, can, logout: onLogout, go, refresh: () => {} }}>
     <div className="app">
@@ -268,13 +271,25 @@ function Shell({ user, theme, setTheme, idleMin, onLogout, forceChange }: { user
       <div className="main">
         <header className="top">
           <button className="btn sm menu-btn" aria-label="Menu" onClick={() => setMenu(!menu)}><LuMenu /></button>
-          <div className="crumb">
-            <span>{user.facilityName || 'Aurelia Flagship'}</span>
-            <span>·</span>
-            <span>{user.branch || 'Main Campus'}</span>
-            <span>/</span>
-            <strong>{cur?.label || 'Workspace'}</strong>
-          </div>
+          <nav className="crumb" aria-label="Breadcrumb">
+            <button type="button" className="crumb-btn" title="Return to facility home" onClick={() => go(first || '')}>{user.facilityName || 'Aurelia Flagship'}</button>
+            <span className="crumb-sep" aria-hidden="true">/</span>
+            <button type="button" className="crumb-btn" title={can('analytics:view') ? 'Compare all Aurelia branches' : 'Return to home'} onClick={() => go(can('analytics:view') ? 'analytics/facilities' : (first || ''))}>{user.branch || 'Main Campus'}</button>
+            {curGroup && <>
+              <span className="crumb-sep" aria-hidden="true">/</span>
+              <button type="button" className="crumb-btn" title={`Go to ${curGroup.group} department`} onClick={() => go(curGroup.items[0].id)}>{curGroup.group}</button>
+            </>}
+            <span className="crumb-sep" aria-hidden="true">/</span>
+            {hasSub ? (
+              <>
+                <button type="button" className="crumb-btn" title={`Back to ${cur?.label}`} onClick={() => go(cur?.id || '')}>{cur?.label || 'Workspace'}</button>
+                <span className="crumb-sep" aria-hidden="true">/</span>
+                <strong aria-current="page">{route.id === 'patient' ? `Patient #${route.arg}` : route.arg === 'facilities' ? 'Facility Analytics' : `Record #${route.arg}`}</strong>
+              </>
+            ) : (
+              <strong aria-current="page">{cur?.label || 'Workspace'}</strong>
+            )}
+          </nav>
           <div className="grow" />
           {can('search:use') && <button className="searchbtn" onClick={() => setPalette(true)} aria-label="Universal search"><LuSearch /> Search patients, orders, staff…<kbd>Ctrl K</kbd></button>}
           {can('assistant:use') && <Btn size="sm" onClick={() => setAi(true)}><LuSparkles /> Intelligence</Btn>}

@@ -83,7 +83,7 @@ route('POST', '/api/auth/login', { open: true }, async (c) => {
   run('UPDATE users SET failed_logins=0, locked_until=NULL, last_login=? WHERE id=?', now(), u.id);
   audit(actor, 'auth.login', 'user', u.id, 'ok', `facility=${meta.facility}`);
   c.setCookie = [cookieHeader(tok, config.sessionAbsMs / 1000, isHttpsReq(c.req))];
-  return { user: publicUser(u, meta), csrf, mustChangePassword: !!u.must_change_password, aiMode: config.aiProvider };
+  return { user: publicUser(u, meta), csrf, sessionToken: tok, mustChangePassword: !!u.must_change_password, aiMode: config.aiProvider };
 });
 
 GET('/api/auth/me', undefined, (c) => {
