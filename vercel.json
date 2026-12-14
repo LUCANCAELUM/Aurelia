@@ -3,11 +3,12 @@
   "buildCommand": "npm run build",
   "outputDirectory": "dist/web",
   "functions": {
-    "api/[...path].mjs": {
+    "api/index.mjs": {
       "includeFiles": "dist/db/migrations/**"
     }
   },
   "rewrites": [
+    { "source": "/api/(.*)", "destination": "/api/index.mjs?__au_path=$1" },
     { "source": "/((?!api/|assets/|favicon\\.svg).*)", "destination": "/index.html" }
   ]
 }

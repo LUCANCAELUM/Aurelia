@@ -166,6 +166,22 @@ test('vitals entry computes NEWS2 and auto-creates an escalation task', async ()
   assert.equal(db.get<any>('SELECT COUNT(*) c FROM tasks WHERE patient_id=?', pid)!.c, before + 1);
   assert.equal((await n.call('POST', `/api/patients/${pid}/vitals`, { hr: 500, sbp: 85, dbp: 50, rr: 26, temp: 39.4, spo2: 89 })).status, 422);
   assert.equal(news2({ rr: 16, spo2: 98, sbp: 120, hr: 70, temp: 36.8 }).score, 0); assert.equal(news2({ rr: 25, spo2: 91, sbp: 85, hr: 135, temp: 39.5 }).score, 14);
+
+  const telBase = await n.call('GET', `/api/patients/${pid}/vitals/telemetry`);
+  assert.equal(telBase.status, 200);
+  assert.equal(telBase.body.has_baseline, true);
+  assert.equal(telBase.body.telemetry.hr, 135);
+  assert.equal(telBase.body.telemetry.sbp, 85);
+  assert.equal(telBase.body.telemetry.spo2, 89);
+  assert.ok(telBase.body.telemetry.map > 0);
+  assert.ok(telBase.body.telemetry.alarms.some((a: any) => a.code === 'HR_CRIT'));
+  assert.ok(telBase.body.telemetry.alarms.some((a: any) => a.code === 'BP_CRIT'));
+  assert.ok(telBase.body.telemetry.alarms.some((a: any) => a.code === 'SPO2_CRIT'));
+  const telLive = await n.call('GET', `/api/patients/${pid}/vitals/telemetry?live=1`);
+  assert.equal(telLive.status, 200);
+  assert.ok(telLive.body.telemetry.hr >= 35 && telLive.body.telemetry.sbp >= 60 && telLive.body.telemetry.spo2 >= 60);
+  const pat = await login('patient');
+  assert.equal((await pat.call('GET', `/api/patients/${pid}/vitals/telemetry`)).status, 403);
 });
 test('EMR: notes role rules, immutability once signed, signature hash', async () => {
   const d = await login('doctor'), n = await login('nurse'), pid = demoPatient();

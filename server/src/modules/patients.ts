@@ -175,6 +175,61 @@ POST('/api/patients/:id/vitals', 'emr:write', (c) => {
   audit(c.actor(), 'vitals.record', 'patient', id, 'ok', `news2=${score.score}`); return { id: vid, news2: score };
 });
 
+GET('/api/patients/:id/vitals/telemetry', 'emr:read', (c) => {
+  const id = int(c.params.id); patientOr404(id);
+  const rows = all('SELECT * FROM vitals WHERE patient_id=? ORDER BY recorded_at DESC LIMIT 20', id);
+  const latest = rows[0] ?? { id: 0, patient_id: id, hr: 76, sbp: 120, dbp: 76, rr: 16, temp: 36.8, spo2: 98, recorded_at: now(), recorded_by: 'Default baseline' };
+  const live = c.query.live === '1';
+  const t = Date.now() / 1000;
+  const p = id * 1.37;
+  const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, Math.round(v)));
+  const hrDelta = live ? Math.round(Math.sin(t * 0.9 + p) * 2 + Math.cos(t * 0.37 + p) * 1.2) : 0;
+  const sbpDelta = live ? Math.round(Math.sin(t * 0.45 + p * 0.7) * 2.5 + Math.cos(t * 0.21 + p) * 1.2) : 0;
+  const dbpDelta = live ? Math.round(Math.sin(t * 0.45 + p * 0.7 + 0.4) * 1.8) : 0;
+  const spo2Delta = live ? (Math.sin(t * 0.31 + p * 1.1) > 0.72 ? -1 : Math.sin(t * 0.27 + p) > 0.8 ? 1 : 0) : 0;
+  const rrDelta = live ? (Math.sin(t * 0.25 + p) > 0.75 ? 1 : Math.sin(t * 0.25 + p) < -0.75 ? -1 : 0) : 0;
+
+  const hr = clamp(Number(latest.hr) + hrDelta, 35, 220);
+  const sbp = clamp(Number(latest.sbp) + sbpDelta, 60, 240);
+  const dbp = clamp(Number(latest.dbp) + dbpDelta, 35, Math.max(40, sbp - 15));
+  const spo2 = clamp(Number(latest.spo2) + spo2Delta, 60, 100);
+  const rr = clamp(Number(latest.rr) + rrDelta, 6, 48);
+  const temp = Number(latest.temp);
+  const map = Math.round((sbp + 2 * dbp) / 3);
+  const pulse_pressure = Math.max(10, sbp - dbp);
+  const score = news2({ hr, sbp, rr, temp, spo2 });
+
+  const alarms: { code: string; param: 'hr' | 'bp' | 'spo2'; severity: 'critical' | 'warning'; message: string }[] = [];
+  if (hr > 130 || hr < 45) alarms.push({ code: 'HR_CRIT', param: 'hr', severity: 'critical', message: hr > 130 ? `Severe tachycardia (${hr} bpm)` : `Severe bradycardia (${hr} bpm)` });
+  else if (hr > 100 || hr < 55) alarms.push({ code: 'HR_WARN', param: 'hr', severity: 'warning', message: hr > 100 ? `Elevated HR (${hr} bpm)` : `Low HR (${hr} bpm)` });
+
+  if (sbp < 90 || sbp >= 180) alarms.push({ code: 'BP_CRIT', param: 'bp', severity: 'critical', message: sbp < 90 ? `Hypotension (${sbp}/${dbp} mmHg)` : `Hypertensive crisis (${sbp}/${dbp} mmHg)` });
+  else if (sbp < 100 || sbp >= 150) alarms.push({ code: 'BP_WARN', param: 'bp', severity: 'warning', message: sbp < 100 ? `Borderline low BP (${sbp}/${dbp} mmHg)` : `Elevated BP (${sbp}/${dbp} mmHg)` });
+
+  if (spo2 < 92) alarms.push({ code: 'SPO2_CRIT', param: 'spo2', severity: 'critical', message: `Critical hypoxia (SpO₂ ${spo2}%)` });
+  else if (spo2 < 95) alarms.push({ code: 'SPO2_WARN', param: 'spo2', severity: 'warning', message: `Low oxygen saturation (SpO₂ ${spo2}%)` });
+
+  return {
+    has_baseline: rows.length > 0,
+    baseline: { ...latest, news2: news2(latest) },
+    telemetry: {
+      hr, sbp, dbp, rr, temp, spo2, map, pulse_pressure,
+      news2: score,
+      delta: {
+        hr: hr - Number(latest.hr),
+        sbp: sbp - Number(latest.sbp),
+        dbp: dbp - Number(latest.dbp),
+        spo2: spo2 - Number(latest.spo2),
+      },
+      alarms,
+      thresholds: { hr: [60, 100], sbp: [90, 140], dbp: [60, 90], spo2: [95, 100] },
+      source: rows.length > 0 ? 'Bedside telemetry (derived from recorded baseline)' : 'Bedside telemetry (default admission baseline)',
+      server_ts: now(),
+    },
+    history: [...rows].reverse().map((r: any) => ({ id: r.id, recorded_at: r.recorded_at, hr: r.hr, sbp: r.sbp, dbp: r.dbp, spo2: r.spo2, rr: r.rr, temp: r.temp, news2: news2(r) })),
+  };
+});
+
 // ---------- FHIR R4-shaped export (not profile-validated) ----------
 GET('/api/patients/:id/fhir', 'emr:read', (c) => {
   const id = int(c.params.id), p = patientOr404(id); touch(c, id, 'fhir.export');

@@ -1,20 +1,326 @@
-import { useState } from 'react';
-import { LuSparkles, LuPenLine, LuFileJson, LuPill, LuFlaskConical, LuScan } from 'react-icons/lu';
+import { useEffect, useRef, useState } from 'react';
+import { LuSparkles, LuPenLine, LuFileJson, LuPill, LuFlaskConical, LuScan, LuActivity, LuHeartPulse, LuGauge, LuWind, LuPause, LuPlay, LuCamera, LuPlus, LuTriangleAlert } from 'react-icons/lu';
 import { useApi, useAuth, toast } from '../lib/hooks';
 import { get, post, patch, fmtDT, errMsg } from '../lib/api';
-import { AiTag, Badge, Btn, Card, Empty, FormModal, Loading, Modal, News, PageHead, Tabs, VerifiedTag, statusTone, useAction } from '../ui';
-import { LineChart } from '../charts';
+import { AiTag, Badge, Btn, Card, Empty, FormModal, Loading, Modal, News, PageHead, Tabs, VerifiedTag, cx, statusTone, useAction } from '../ui';
+import { LineChart, Spark } from '../charts';
 import { OrderImagingModal, OrderLabModal, PrescribeModal, usePatientOptions } from './shared';
 
 const txt = (x: any) => (typeof x === 'string' ? x : [x?.title, x?.detail ?? x?.note ?? x?.text].filter(Boolean).join(' — '));
+
+interface TelemetrySample {
+  hr: number;
+  sbp: number;
+  dbp: number;
+  rr: number;
+  temp: number;
+  spo2: number;
+  map: number;
+  pulse_pressure: number;
+  news2: { score: number; level: string; response: string };
+  delta: { hr: number; sbp: number; dbp: number; spo2: number };
+  alarms: { code: string; param: 'hr' | 'bp' | 'spo2'; severity: 'critical' | 'warning'; message: string }[];
+  thresholds: { hr: [number, number]; sbp: [number, number]; dbp: [number, number]; spo2: [number, number] };
+  source: string;
+  server_ts: string;
+}
+
+function waveValue(kind: 'ecg' | 'art' | 'pleth', phase: number): number {
+  const f = ((phase % 1) + 1) % 1;
+  if (kind === 'ecg') {
+    if (f > 0.12 && f < 0.22) return 0.16 * Math.sin(((f - 0.12) / 0.1) * Math.PI); // P wave
+    if (f >= 0.28 && f < 0.31) return -0.18 * Math.sin(((f - 0.28) / 0.03) * Math.PI); // Q dip
+    if (f >= 0.31 && f < 0.36) return 0.95 * Math.sin(((f - 0.31) / 0.05) * Math.PI); // R spike
+    if (f >= 0.36 && f < 0.4) return -0.32 * Math.sin(((f - 0.36) / 0.04) * Math.PI); // S dip
+    if (f > 0.5 && f < 0.68) return 0.24 * Math.sin(((f - 0.5) / 0.18) * Math.PI); // T wave
+    return 0;
+  }
+  if (kind === 'art') {
+    if (f < 0.18) return Math.sin((f / 0.18) * (Math.PI / 2)) * 0.92;
+    if (f < 0.38) return 0.92 - ((f - 0.18) / 0.2) * 0.42;
+    if (f < 0.46) return 0.5 + Math.sin(((f - 0.38) / 0.08) * Math.PI) * 0.12; // dicrotic notch
+    return 0.5 * Math.pow(Math.max(0, 1 - (f - 0.46) / 0.54), 1.4);
+  }
+  // plethysmograph
+  if (f < 0.26) return Math.sin((f / 0.26) * (Math.PI / 2)) * 0.88;
+  return 0.88 * Math.pow(Math.max(0, 1 - (f - 0.26) / 0.74), 1.7) + (f > 0.45 && f < 0.58 ? 0.08 * Math.sin(((f - 0.45) / 0.13) * Math.PI) : 0);
+}
+
+function TelemetryWave({ kind, rate, color, live }: { kind: 'ecg' | 'art' | 'pleth'; rate: number; color: string; live: boolean }) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  const rateRef = useRef(rate);
+  rateRef.current = rate;
+
+  useEffect(() => {
+    const cv = ref.current;
+    if (!cv) return;
+    const reduced = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+    let raf = 0;
+    const start = performance.now();
+
+    const draw = (nowMs: number) => {
+      const ctx = cv.getContext('2d');
+      if (!ctx) return;
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const w = cv.clientWidth || 240, h = cv.clientHeight || 42;
+      if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {
+        cv.width = Math.round(w * dpr);
+        cv.height = Math.round(h * dpr);
+      }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+
+      // Subtle clinical monitor grid
+      ctx.strokeStyle = 'rgba(148,163,184,0.1)';
+      ctx.lineWidth = 1;
+      for (let gx = 0; gx < w; gx += 20) { ctx.beginPath(); ctx.moveTo(gx, 0); ctx.lineTo(gx, h); ctx.stroke(); }
+      ctx.beginPath(); ctx.moveTo(0, h * 0.5); ctx.lineTo(w, h * 0.5); ctx.stroke();
+
+      const elapsed = live && !reduced ? (nowMs - start) / 1000 : 0.4;
+      const beatsPerSec = Math.max(0.5, Math.min(3.4, (rateRef.current || 72) / 60));
+      const baseY = kind === 'ecg' ? h * 0.62 : h * 0.78;
+      const amp = kind === 'ecg' ? h * 0.44 : h * 0.58;
+      const cyclesAcross = 2.6;
+
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.7;
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      for (let x = 0; x <= w; x += 2) {
+        const phase = (x / w) * cyclesAcross - elapsed * beatsPerSec;
+        const y = baseY - waveValue(kind, phase) * amp;
+        if (x === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+
+      if (live && !reduced) {
+        const headX = ((elapsed * 68) % w);
+        const headPhase = (headX / w) * cyclesAcross - elapsed * beatsPerSec;
+        const headY = baseY - waveValue(kind, headPhase) * amp;
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.arc(headX, headY, 2.8, 0, Math.PI * 2);
+        ctx.fill();
+        raf = requestAnimationFrame(draw);
+      }
+    };
+
+    draw(performance.now());
+    return () => { if (raf) cancelAnimationFrame(raf); };
+  }, [kind, color, live]);
+
+  return <canvas ref={ref} className="tel-wave" aria-hidden="true" />;
+}
+
+function LiveVitalsMonitor({ patientId, canWrite, refreshKey, onRecordManual, onCaptured }: {
+  patientId: number;
+  canWrite: boolean;
+  refreshKey: number;
+  onRecordManual: () => void;
+  onCaptured: () => void;
+}) {
+  const [live, setLive] = useState(true);
+  const [tel, setTel] = useState<TelemetrySample | null>(null);
+  const [baseline, setBaseline] = useState<any>(null);
+  const [hasBaseline, setHasBaseline] = useState(true);
+  const [buf, setBuf] = useState<{ hr: number; sbp: number; dbp: number; spo2: number }[]>([]);
+  const [busySnap, setBusySnap] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    setTel(null);
+    setBaseline(null);
+    setBuf([]);
+    setErr(null);
+  }, [patientId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const pull = async () => {
+      try {
+        const res = await get<any>(`/api/patients/${patientId}/vitals/telemetry?live=${live ? '1' : '0'}`);
+        if (cancelled) return;
+        setTel(res.telemetry);
+        setBaseline(res.baseline);
+        setHasBaseline(Boolean(res.has_baseline));
+        setErr(null);
+        setBuf((prev) => {
+          const seed = prev.length
+            ? prev
+            : (res.history ?? []).slice(-18).map((h: any) => ({ hr: h.hr, sbp: h.sbp, dbp: h.dbp, spo2: h.spo2 }));
+          return [...seed, { hr: res.telemetry.hr, sbp: res.telemetry.sbp, dbp: res.telemetry.dbp, spo2: res.telemetry.spo2 }].slice(-24);
+        });
+      } catch (x: any) {
+        if (!cancelled) setErr(errMsg(x));
+      }
+    };
+    pull();
+    if (!live) return () => { cancelled = true; };
+    const timer = setInterval(pull, 2000);
+    return () => { cancelled = true; clearInterval(timer); };
+  }, [patientId, live, refreshKey]);
+
+  const captureSnapshot = async () => {
+    if (!tel || busySnap) return;
+    setBusySnap(true);
+    try {
+      const r = await post<any>(`/api/patients/${patientId}/vitals`, {
+        hr: tel.hr,
+        sbp: tel.sbp,
+        dbp: tel.dbp,
+        rr: tel.rr,
+        temp: tel.temp,
+        spo2: tel.spo2,
+      });
+      toast(`Telemetry snapshot saved · NEWS2 ${r.news2?.score ?? tel.news2.score}`);
+      onCaptured();
+    } catch (x) {
+      toast(errMsg(x), 'crit');
+    } finally {
+      setBusySnap(false);
+    }
+  };
+
+  const alarmFor = (param: 'hr' | 'bp' | 'spo2') => {
+    const hits = (tel?.alarms ?? []).filter((a) => a.param === param);
+    return hits.some((a) => a.severity === 'critical') ? 'crit' : hits.length ? 'warn' : '';
+  };
+  const fmtDelta = (d: number, unit = '') => (d > 0 ? `+${d}${unit}` : d < 0 ? `${d}${unit}` : `0${unit}`);
+
+  return (
+    <Card
+      className="tel-card"
+      tilt={false}
+      title={
+        <span className="row gap8 wrap">
+          <LuActivity style={{ color: 'var(--cyan)' }} />
+          <span>Vital signs telemetry monitor</span>
+          <span className={cx('tel-live', !live && 'paused')}>
+            <span className="tel-dot" />
+            {live ? 'LIVE · 2s' : 'PAUSED'}
+          </span>
+          {tel && <News n={tel.news2} />}
+        </span>
+      }
+      right={
+        <div className="row gap8 wrap">
+          <Btn size="sm" onClick={() => setLive((v) => !v)}>
+            {live ? <><LuPause /> Pause</> : <><LuPlay /> Resume</>}
+          </Btn>
+          {canWrite && tel && (
+            <Btn size="sm" variant="ok" busy={busySnap} onClick={captureSnapshot}>
+              <LuCamera /> Capture snapshot
+            </Btn>
+          )}
+          {canWrite && (
+            <Btn size="sm" variant="primary" onClick={onRecordManual}>
+              <LuPlus /> Record manual
+            </Btn>
+          )}
+        </div>
+      }
+    >
+      {err && <div className="err" style={{ marginBottom: 10 }}>{err}</div>}
+      {tel && tel.alarms.length > 0 && (
+        <div className="tel-alarms" role="status" aria-live="polite">
+          {tel.alarms.map((a) => (
+            <Badge key={a.code} tone={a.severity === 'critical' ? 'crit' : 'warn'}>
+              <LuTriangleAlert /> {a.message}
+            </Badge>
+          ))}
+        </div>
+      )}
+      {!tel ? (
+        <div className="mute" style={{ fontSize: 12.5 }}>Connecting bedside telemetry stream…</div>
+      ) : (
+        <>
+          <div className="grid g3">
+            <div className={cx('tel-channel', alarmFor('hr'))}>
+              <div className="row between">
+                <span className="tel-label"><LuHeartPulse style={{ color: '#fb7185' }} /> Heart rate · ECG II</span>
+                <Badge tone={alarmFor('hr') === 'crit' ? 'crit' : alarmFor('hr') === 'warn' ? 'warn' : 'ok'}>
+                  {alarmFor('hr') ? 'Alert' : 'Normal'}
+                </Badge>
+              </div>
+              <div className="row between" style={{ alignItems: 'baseline' }}>
+                <div className="tel-val" style={{ color: alarmFor('hr') === 'crit' ? 'var(--crit)' : '#fb7185' }}>
+                  {tel.hr}<span className="tel-unit">bpm</span>
+                </div>
+                <span className="mono mute">Δ {fmtDelta(tel.delta.hr)} · 60–100</span>
+              </div>
+              <TelemetryWave kind="ecg" rate={tel.hr} color="#34d399" live={live} />
+              <div className="row between">
+                <span className="mute" style={{ fontSize: 11.5 }}>Trend ({buf.length} samples)</span>
+                <Spark data={buf.map((x) => x.hr)} color="#fb7185" w={92} h={22} />
+              </div>
+            </div>
+
+            <div className={cx('tel-channel', alarmFor('bp'))}>
+              <div className="row between">
+                <span className="tel-label"><LuGauge style={{ color: '#22d3ee' }} /> Blood pressure · NIBP</span>
+                <Badge tone={alarmFor('bp') === 'crit' ? 'crit' : alarmFor('bp') === 'warn' ? 'warn' : 'ok'}>
+                  MAP {tel.map}
+                </Badge>
+              </div>
+              <div className="row between" style={{ alignItems: 'baseline' }}>
+                <div className="tel-val" style={{ color: alarmFor('bp') === 'crit' ? 'var(--crit)' : 'var(--cobalt)' }}>
+                  {tel.sbp}/{tel.dbp}<span className="tel-unit">mmHg</span>
+                </div>
+                <span className="mono mute">PP {tel.pulse_pressure} · 90–140</span>
+              </div>
+              <TelemetryWave kind="art" rate={tel.hr} color="#38bdf8" live={live} />
+              <div className="row between">
+                <span className="mute" style={{ fontSize: 11.5 }}>Sys trend ({fmtDelta(tel.delta.sbp)})</span>
+                <Spark data={buf.map((x) => x.sbp)} color="#22d3ee" w={92} h={22} />
+              </div>
+            </div>
+
+            <div className={cx('tel-channel', alarmFor('spo2'))}>
+              <div className="row between">
+                <span className="tel-label"><LuWind style={{ color: '#818cf8' }} /> Oxygen saturation · SpO₂</span>
+                <Badge tone={alarmFor('spo2') === 'crit' ? 'crit' : alarmFor('spo2') === 'warn' ? 'warn' : 'ok'}>
+                  {tel.spo2 >= 95 ? 'Target ≥95%' : 'Hypoxia'}
+                </Badge>
+              </div>
+              <div className="row between" style={{ alignItems: 'baseline' }}>
+                <div className="tel-val" style={{ color: alarmFor('spo2') === 'crit' ? 'var(--crit)' : 'var(--violet)' }}>
+                  {tel.spo2}<span className="tel-unit">%</span>
+                </div>
+                <span className="mono mute">RR {tel.rr}/m · T {tel.temp}°C</span>
+              </div>
+              <TelemetryWave kind="pleth" rate={tel.hr} color="#a5b4fc" live={live} />
+              <div className="row between">
+                <span className="mute" style={{ fontSize: 11.5 }}>Δ {fmtDelta(tel.delta.spo2, '%')} · Trend</span>
+                <Spark data={buf.map((x) => x.spo2)} color="#8b5cf6" w={92} h={22} />
+              </div>
+            </div>
+          </div>
+          <div className="row between wrap" style={{ marginTop: 10, fontSize: 11.5 }}>
+            <span className="mute">
+              {tel.source} · {hasBaseline && baseline ? `Baseline recorded ${fmtDT(baseline.recorded_at)}` : 'No prior manual observation recorded'}
+            </span>
+            <span className="mono mute">
+              Updated {new Date(tel.server_ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+            </span>
+          </div>
+        </>
+      )}
+    </Card>
+  );
+}
+
 export function Workspace({ arg }: { arg: string }) {
   const { can, go } = useAuth(), pts = usePatientOptions(), id = Number(arg);
   if (!id) return <><PageHead title="Clinical Workspace" sub="Everything for one patient on one screen" /><Card><div style={{ maxWidth: 420 }}><label className="lbl">Choose a patient</label><select defaultValue="" onChange={(e) => e.target.value && go('workspace/' + e.target.value)} aria-label="Patient"><option value="">Select…</option>{pts.map((p) => <option key={p.value} value={p.value}>{p.label}</option>)}</select></div></Card></>;
   return <WS id={id} can={can} go={go} />;
 }
+
 function WS({ id, can, go }: any) {
   const emr = useApi<any>(`/api/patients/${id}/emr`), pat = useApi<any>(`/api/patients/${id}`), ai = useApi<any>(can('ai:clinical') ? `/api/ai/patient/${id}` : null);
-  const [tab, setTab] = useState('notes'), [m, setM] = useState<any>(null), [draft, setDraft] = useState<any>(null), reloadAll = () => { emr.reload(); pat.reload(); ai.reload(); }, a = useAction(reloadAll);
+  const [tab, setTab] = useState('notes'), [m, setM] = useState<any>(null), [draft, setDraft] = useState<any>(null), [vitRefresh, setVitRefresh] = useState(0);
+  const reloadAll = () => { emr.reload(); pat.reload(); ai.reload(); setVitRefresh((x) => x + 1); }, a = useAction(reloadAll);
   const p = pat.data?.patient, e = emr.data, v = e?.vitals?.[0];
   const mkDraft = async (type: string) => { try { setDraft(await post(`/api/ai/patient/${id}/draft`, { type })); } catch (x) { toast(errMsg(x), 'crit'); } };
   const useDraft = () => { setM({ t: 'note', body: draft.body, ai: true, kind: draft.kind === 'discharge' ? 'discharge' : draft.kind }); setDraft(null); };
@@ -24,6 +330,13 @@ function WS({ id, can, go }: any) {
       {can('pharm:prescribe') && <Btn onClick={() => setM({ t: 'rx' })}><LuPill /> Prescribe</Btn>}{can('lab:order') && <Btn onClick={() => setM({ t: 'lab' })}><LuFlaskConical /> Lab</Btn>}{can('rad:order') && <Btn onClick={() => setM({ t: 'img' })}><LuScan /> Imaging</Btn>}
       <Btn onClick={async () => { const b = await get(`/api/patients/${id}/fhir`); setM({ t: 'fhir', b }); }}><LuFileJson /> FHIR</Btn></PageHead>
     {e.allergies.length > 0 && <div className="warnbox" style={{ marginBottom: 12, borderColor: 'rgba(251,113,133,.5)' }}><b>Allergies:</b> {e.allergies.map((x: any) => <Badge key={x.id} tone="crit">{x.substance}</Badge>)}</div>}
+    <LiveVitalsMonitor
+      patientId={id}
+      canWrite={can('emr:write')}
+      refreshKey={vitRefresh}
+      onRecordManual={() => setM({ t: 'vit' })}
+      onCaptured={reloadAll}
+    />
     <div className="grid g32"><div className="col">
       <Tabs value={tab} onChange={setTab} tabs={[{ id: 'notes', label: `Notes (${e.notes.length})` }, { id: 'vitals', label: 'Vitals' }, { id: 'meds', label: `Medication (${e.medications.length})` }, { id: 'results', label: 'Results' }, { id: 'audit', label: 'Access trail' }]} />
       {tab === 'notes' && <Card title="Clinical notes" right={<>{can('emr:write') && <Btn size="sm" variant="primary" onClick={() => setM({ t: 'note' })}><LuPenLine /> New note</Btn>}</>} tilt={false}>{e.notes.length === 0 && <Empty />}<div className="stack">{e.notes.map((n: any) => <div key={n.id} className="lcard"><div className="row between wrap"><div className="row gap4"><Badge tone="violet">{n.kind}</Badge>{n.ai_assisted ? <AiTag /> : null}{n.signed_at ? <Badge tone="ok">signed · {n.signed_by}</Badge> : <Badge tone="warn">draft</Badge>}</div><span className="mute" style={{ fontSize: 11.5 }}>{n.author} · {fmtDT(n.created_at)}</span></div><div style={{ whiteSpace: 'pre-wrap', fontSize: 13, margin: '8px 0' }}>{n.body}</div>
