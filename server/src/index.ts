@@ -1,19 +1,10 @@
 import { config } from './config.ts';
-import './db.ts';
-import { makeServer } from './http.ts';
-import './modules/auth.ts';
-import './modules/patients.ts';
-import './modules/ops.ts';
-import './modules/insights.ts';
-import './modules/clinical.ts';
-import './modules/biz.ts';
-import './modules/ai.ts';
-import './modules/admin.ts';
-import { seedDemo, DEMO_PASSWORD } from './seed.ts';
+import { ensureReady, makeServer } from './app.ts';
+import { DEMO_PASSWORD } from './seed.ts';
 import { log } from './log.ts';
 
 export async function start(port = config.port, host = config.host) {
-  if (config.seedDemo) { await seedDemo(); }
+  await ensureReady();
   const server = makeServer();
   server.on('clientError', (err: any, socket) => {
     if (err?.code === 'ECONNRESET' || !socket.writable) return;

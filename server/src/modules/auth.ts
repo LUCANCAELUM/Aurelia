@@ -1,30 +1,17 @@
 import { z } from 'zod';
-import { GET, POST, route, HttpError, cookieHeader, isHttpsReq, rateLimited } from '../http.ts';
+import {
+  GET, POST, route, HttpError, cookieHeader, isHttpsReq, rateLimited,
+  FACILITY_REGISTRY, buildFacilityMeta, setSessionFacility, deleteSessionFacility, getSessionFacility,
+} from '../http.ts';
 import { all, get, run, now } from '../db.ts';
-import { hashPassword, verifyPassword, passwordPolicyError, sha256, token, encrypt, decrypt, verifyTotp, newTotpSecret } from '../crypto.ts';
+import { hashPassword, verifyPassword, passwordPolicyError, sha256, token, signSessionToken, encrypt, decrypt, verifyTotp, newTotpSecret } from '../crypto.ts';
 import { audit } from '../audit.ts';
 import { config } from '../config.ts';
 import { ROLE_LABELS, ROLE_PERMS } from '../rbac.ts';
 
+export { FACILITY_REGISTRY, getSessionFacility };
+
 let dummyHash: Promise<string> | null = null; // equalises timing for unknown usernames
-const sessionFacility = new Map<string, { facility: string; facilityName: string; branch: string; mflCode: string; facilityLevel: string }>();
-
-export const FACILITY_REGISTRY: Record<string, { name: string; mflCode: string; level: string }> = {
-  'AURELIA-MAIN': { name: 'Aurelia Flagship Referral Hospital', mflCode: 'MFL-13084', level: 'Level 5 · Referral Hospital' },
-  'AURELIA-WEST': { name: 'Aurelia Westlands Outpatient & Day Surgery', mflCode: 'MFL-18421', level: 'Level 4 · Sub-County / Day Surgery' },
-  'AURELIA-MCH': { name: 'Aurelia Maternal & Child Wing', mflCode: 'MFL-15209', level: 'Level 4 · Specialist Wing' },
-};
-
-export function getSessionFacility(sessionId?: string) {
-  const m = sessionId ? sessionFacility.get(sessionId) : undefined;
-  return m ?? {
-    facility: 'AURELIA-MAIN',
-    facilityName: FACILITY_REGISTRY['AURELIA-MAIN'].name,
-    branch: 'Main Campus',
-    mflCode: FACILITY_REGISTRY['AURELIA-MAIN'].mflCode,
-    facilityLevel: FACILITY_REGISTRY['AURELIA-MAIN'].level,
-  };
-}
 
 const publicUser = (u: any, meta?: { facility: string; facilityName: string; branch: string; mflCode: string; facilityLevel: string }) => ({
   id: u.id, username: u.username, name: u.name, role: u.role, roleLabel: (ROLE_LABELS as any)[u.role],
@@ -67,19 +54,21 @@ route('POST', '/api/auth/login', { open: true }, async (c) => {
     if (!otp) throw new HttpError(401, 'mfa_required', 'Enter your authenticator code');
     if (!verifyTotp(decrypt(u.mfa_secret_enc) || '', otp)) fail('bad_otp');
   }
-  const tok = token(), csrf = token(16), sid = sha256(tok);
-  const facCode = (facility && facility.toUpperCase()) || 'AURELIA-MAIN';
-  const reg = FACILITY_REGISTRY[facCode];
-  const meta = {
-    facility: facCode,
-    facilityName: reg?.name || `${facCode} Health Campus`,
-    branch: branch || 'Main Campus',
-    mflCode: reg?.mflCode || 'MFL-CUSTOM',
-    facilityLevel: reg?.level || 'Registered Health Facility',
-  };
-  sessionFacility.set(sid, meta);
-  if (sessionFacility.size > 5000) sessionFacility.clear();
-  run('INSERT INTO sessions (id,user_id,csrf,created_at,last_seen,expires_at,ip,ua) VALUES (?,?,?,?,?,?,?,?)', sid, u.id, csrf, now(), now(), new Date(Date.now() + config.sessionAbsMs).toISOString(), c.ip, String(c.req.headers['user-agent'] || '').slice(0, 160));
+  const meta = buildFacilityMeta(facility, branch);
+  const csrf = token(16), nowMs = Date.now(), expMs = nowMs + config.sessionAbsMs;
+  const tok = signSessionToken({
+    id: token(16),
+    uid: u.id,
+    un: u.username,
+    csrf,
+    fac: meta.facility,
+    br: meta.branch,
+    iat: nowMs,
+    exp: expMs,
+  });
+  const sid = sha256(tok);
+  setSessionFacility(sid, meta);
+  run('INSERT INTO sessions (id,user_id,csrf,created_at,last_seen,expires_at,ip,ua) VALUES (?,?,?,?,?,?,?,?)', sid, u.id, csrf, now(), now(), new Date(expMs).toISOString(), c.ip, String(c.req.headers['user-agent'] || '').slice(0, 160));
   run('UPDATE users SET failed_logins=0, locked_until=NULL, last_login=? WHERE id=?', now(), u.id);
   audit(actor, 'auth.login', 'user', u.id, 'ok', `facility=${meta.facility}`);
   c.setCookie = [cookieHeader(tok, config.sessionAbsMs / 1000, isHttpsReq(c.req))];
@@ -90,14 +79,14 @@ GET('/api/auth/me', undefined, (c) => {
   const u = get('SELECT * FROM users WHERE id=?', c.user!.id);
   const s = get('SELECT csrf, expires_at FROM sessions WHERE id=?', c.sessionId);
   if (!u || !s) throw new HttpError(401, 'unauthenticated');
-  const meta = c.sessionId ? sessionFacility.get(c.sessionId) : undefined;
+  const meta = getSessionFacility(c.sessionId ?? undefined);
   return { user: publicUser(u, meta), csrf: s.csrf, expiresAt: s.expires_at, idleMinutes: config.sessionIdleMs / 60000, aiMode: config.aiProvider };
 });
 
 POST('/api/auth/logout', undefined, (c) => {
   if (c.sessionId) {
     run('UPDATE sessions SET revoked=1 WHERE id=?', c.sessionId);
-    sessionFacility.delete(c.sessionId);
+    deleteSessionFacility(c.sessionId);
   }
   audit(c.actor(), 'auth.logout', 'user', c.user!.id);
   c.setCookie = [cookieHeader('', 0, isHttpsReq(c.req))]; return { ok: true };
@@ -133,5 +122,5 @@ POST('/api/auth/mfa/disable', undefined, async (c) => {
 });
 
 GET('/api/health', undefined, () => ({ status: 'ok', time: now() }));
-route('GET', '/api/ping', { open: true }, () => ({ status: 'ok', demo: config.seedDemo }));
+route('GET', '/api/ping', { open: true }, () => ({ status: 'ok' }));
 void all;

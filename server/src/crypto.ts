@@ -7,6 +7,42 @@ const scrypt = promisify(scryptCb) as (pw: string, salt: Buffer, len: number, o:
 export const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
 export const token = (n = 32) => randomBytes(n).toString('base64url');
 
+export interface SignedSessionPayload {
+  id: string;
+  uid: number;
+  un: string;
+  csrf: string;
+  fac: string;
+  br: string;
+  iat: number;
+  exp: number;
+}
+
+export function signSessionToken(payload: SignedSessionPayload): string {
+  const body = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = createHmac('sha256', config.sessionKey).update(body).digest('base64url');
+  return `v2.${body}.${sig}`;
+}
+
+export function verifySessionToken(tok: string | undefined): SignedSessionPayload | null {
+  if (!tok || !tok.startsWith('v2.')) return null;
+  const parts = tok.split('.');
+  if (parts.length !== 3) return null;
+  const [, body, sig] = parts;
+  if (!body || !sig) return null;
+  try {
+    const expected = createHmac('sha256', config.sessionKey).update(body).digest();
+    const actual = Buffer.from(sig, 'base64url');
+    if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) return null;
+    const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as SignedSessionPayload;
+    if (!parsed || typeof parsed.uid !== 'number' || typeof parsed.un !== 'string' || typeof parsed.csrf !== 'string' || typeof parsed.exp !== 'number') return null;
+    if (parsed.exp <= Date.now()) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 /** Field-level AES-256-GCM. Format: v1:iv:tag:ciphertext (base64). */
 export function encrypt(plain: string | null | undefined): string | null {
   if (plain == null || plain === '') return null;

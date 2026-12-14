@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { ZodError, type ZodTypeAny, type z } from 'zod';
 import { config } from './config.ts';
 import { all, get, run, now } from './db.ts';
-import { sha256 } from './crypto.ts';
+import { sha256, verifySessionToken } from './crypto.ts';
 import { audit } from './audit.ts';
 import { can, type Perm, type Role } from './rbac.ts';
 import { log } from './log.ts';
@@ -45,18 +45,74 @@ export function rateLimited(key: string, max: number, windowMs: number): boolean
   return arr.length > max;
 }
 
-// ---- sessions ----
-export function loadSession(token: string | undefined): { user: User; sessionId: string; csrf: string } | null {
+// ---- sessions & facility context ----
+export const FACILITY_REGISTRY: Record<string, { name: string; mflCode: string; level: string }> = {
+  'AURELIA-MAIN': { name: 'Aurelia Flagship Referral Hospital', mflCode: 'MFL-13084', level: 'Level 5 · Referral Hospital' },
+  'AURELIA-WEST': { name: 'Aurelia Westlands Outpatient & Day Surgery', mflCode: 'MFL-18421', level: 'Level 4 · Sub-County / Day Surgery' },
+  'AURELIA-MCH': { name: 'Aurelia Maternal & Child Wing', mflCode: 'MFL-15209', level: 'Level 4 · Specialist Wing' },
+};
+
+const sessionFacility = new Map<string, { facility: string; facilityName: string; branch: string; mflCode: string; facilityLevel: string }>();
+
+export function buildFacilityMeta(facility?: string, branch?: string) {
+  const facCode = (facility && facility.trim().toUpperCase()) || 'AURELIA-MAIN';
+  const reg = FACILITY_REGISTRY[facCode];
+  return {
+    facility: facCode,
+    facilityName: reg?.name || `${facCode} Health Campus`,
+    branch: (branch && branch.trim()) || 'Main Campus',
+    mflCode: reg?.mflCode || 'MFL-CUSTOM',
+    facilityLevel: reg?.level || 'Registered Health Facility',
+  };
+}
+
+export function setSessionFacility(sessionId: string, meta: { facility: string; facilityName: string; branch: string; mflCode: string; facilityLevel: string }) {
+  sessionFacility.set(sessionId, meta);
+  if (sessionFacility.size > 5000) sessionFacility.clear();
+}
+
+export function deleteSessionFacility(sessionId: string) {
+  sessionFacility.delete(sessionId);
+}
+
+export function getSessionFacility(sessionId?: string) {
+  const m = sessionId ? sessionFacility.get(sessionId) : undefined;
+  return m ?? buildFacilityMeta('AURELIA-MAIN', 'Main Campus');
+}
+
+export function loadSession(token: string | undefined, meta?: { ip?: string; ua?: string }): { user: User; sessionId: string; csrf: string } | null {
   if (!token) return null;
   const id = sha256(token);
   const s = get('SELECT s.*, u.username, u.name, u.role, u.patient_id, u.department, u.active FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.id=?', id);
-  if (!s || s.revoked || !s.active) return null;
   const t = Date.now();
-  if (new Date(s.expires_at).getTime() < t || t - new Date(s.last_seen).getTime() > config.sessionIdleMs) {
-    run('UPDATE sessions SET revoked=1 WHERE id=?', id); return null;
+  if (s) {
+    if (s.revoked || !s.active) return null;
+    if (new Date(s.expires_at).getTime() < t || t - new Date(s.last_seen).getTime() > config.sessionIdleMs) {
+      run('UPDATE sessions SET revoked=1 WHERE id=?', id);
+      return null;
+    }
+    run('UPDATE sessions SET last_seen=? WHERE id=?', now(), id);
+    if (!sessionFacility.has(id)) {
+      const p = verifySessionToken(token);
+      if (p) setSessionFacility(id, buildFacilityMeta(p.fac, p.br));
+    }
+    return { sessionId: id, csrf: s.csrf, user: { id: s.user_id, username: s.username, name: s.name, role: s.role, patient_id: s.patient_id, department: s.department } };
   }
-  run('UPDATE sessions SET last_seen=? WHERE id=?', now(), id);
-  return { sessionId: id, csrf: s.csrf, user: { id: s.user_id, username: s.username, name: s.name, role: s.role, patient_id: s.patient_id, department: s.department } };
+  // Ephemeral serverless / cold-start recovery: if this instance's SQLite has not seen the session yet,
+  // verify the HMAC-SHA256 v2 token and re-hydrate the session if the user is active.
+  const p = verifySessionToken(token);
+  if (!p) return null;
+  const u = get('SELECT * FROM users WHERE id=? AND active=1', p.uid) ?? get('SELECT * FROM users WHERE username=? AND active=1', p.un);
+  if (!u) return null;
+  const expIso = new Date(p.exp).toISOString();
+  try {
+    run(
+      'INSERT OR IGNORE INTO sessions (id,user_id,csrf,created_at,last_seen,expires_at,ip,ua) VALUES (?,?,?,?,?,?,?,?)',
+      id, u.id, p.csrf, new Date(p.iat || t).toISOString(), now(), expIso, meta?.ip || 'serverless', (meta?.ua || '').slice(0, 160),
+    );
+  } catch {}
+  setSessionFacility(id, buildFacilityMeta(p.fac, p.br));
+  return { sessionId: id, csrf: p.csrf, user: { id: u.id, username: u.username, name: u.name, role: u.role, patient_id: u.patient_id, department: u.department } };
 }
 export const isHttpsReq = (req?: IncomingMessage) =>
   config.cookieSecure ||
@@ -133,7 +189,8 @@ export async function handle(req: IncomingMessage, res: ServerResponse) {
     if (!match) throw new HttpError(404, 'not_found');
     const { r, m } = match;
     const bearer = String(req.headers.authorization || '').match(/^Bearer\s+(.+)$/i)?.[1]?.trim();
-    const ses = loadSession(parseCookies(req.headers.cookie).au_session) ?? loadSession(bearer);
+    const reqMeta = { ip, ua: String(req.headers['user-agent'] || '') };
+    const ses = loadSession(parseCookies(req.headers.cookie).au_session, reqMeta) ?? loadSession(bearer, reqMeta);
     user = ses?.user ?? null;
     const params: Record<string, string> = {};
     for (let i = 0; i < r.keys.length; i++) {

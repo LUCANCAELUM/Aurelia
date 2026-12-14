@@ -31,7 +31,6 @@ const NAV: { group: string; items: Item[] }[] = [
   { group: 'My care', items: [{ id: 'portal', label: 'My Health', icon: LuHeartPulse, perm: 'portal:self', comp: Portal }] },
 ];
 
-const STAFF_DEMO = ['superadmin', 'hospadmin', 'director', 'doctor', 'nurse', 'pharmacist', 'labsci', 'radiologist', 'reception', 'cashier', 'accountant', 'hr'];
 const FACILITIES = [
   { code: 'AURELIA-MAIN', name: 'Aurelia Flagship Referral Hospital', region: 'Main Medical Campus' },
   { code: 'AURELIA-WEST', name: 'Aurelia Westlands Outpatient & Day Surgery', region: 'Westlands Wing' },
@@ -89,9 +88,7 @@ function Login({ onLogin, theme, setTheme }: { onLogin: (r: any) => void; theme:
   const [branch, setBranch] = useState('Main Campus');
   const [portal, setPortal] = useState<'staff' | 'patient'>('staff');
   const [u, setU] = useState(''), [p, setP] = useState(''), [showPw, setShowPw] = useState(false);
-  const [otp, setOtp] = useState(''), [needOtp, setNeed] = useState(false), [err, setErr] = useState(''), [busy, setBusy] = useState(false), [demo, setDemo] = useState(false);
-
-  useEffect(() => { get('/api/ping').then((r) => setDemo(!!r.demo)).catch(() => {}); }, []);
+  const [otp, setOtp] = useState(''), [needOtp, setNeed] = useState(false), [err, setErr] = useState(''), [busy, setBusy] = useState(false);
 
   const resolvedFac = FACILITIES.find((f) => f.code === facility.trim().toUpperCase()) || {
     code: facility.trim().toUpperCase() || 'AURELIA-MAIN',
@@ -193,8 +190,8 @@ function Login({ onLogin, theme, setTheme }: { onLogin: (r: any) => void; theme:
           </div>
 
           <div className="portal-seg" role="tablist" aria-label="Portal type">
-            <button type="button" role="tab" aria-selected={portal === 'staff'} className={portal === 'staff' ? 'on' : ''} onClick={() => { setPortal('staff'); if (u === 'patient') { setU(''); setP(''); } }}>Staff & Clinician Portal</button>
-            <button type="button" role="tab" aria-selected={portal === 'patient'} className={portal === 'patient' ? 'on' : ''} onClick={() => { setPortal('patient'); if (demo) { setU('patient'); setP('Aurelia!Demo2026'); } }}>Patient Portal</button>
+            <button type="button" role="tab" aria-selected={portal === 'staff'} className={portal === 'staff' ? 'on' : ''} onClick={() => { setPortal('staff'); setErr(''); setNeed(false); }}>Staff & Clinician Portal</button>
+            <button type="button" role="tab" aria-selected={portal === 'patient'} className={portal === 'patient' ? 'on' : ''} onClick={() => { setPortal('patient'); setErr(''); setNeed(false); }}>Patient Portal</button>
           </div>
 
           <div className="grid g2" style={{ gap: 10 }}>
@@ -204,7 +201,7 @@ function Login({ onLogin, theme, setTheme }: { onLogin: (r: any) => void; theme:
               </select>
             </label>
             <label className="f">Username
-              <input autoFocus autoComplete="username" value={u} onChange={(e) => setU(e.target.value)} placeholder={portal === 'patient' ? 'patient' : 'clinician username'} required />
+              <input autoFocus autoComplete="username" value={u} onChange={(e) => setU(e.target.value)} placeholder={portal === 'patient' ? 'patient username' : 'clinician username'} required />
             </label>
           </div>
 
@@ -220,17 +217,6 @@ function Login({ onLogin, theme, setTheme }: { onLogin: (r: any) => void; theme:
           {needOtp && <label className="f">Authenticator code<input inputMode="numeric" maxLength={6} autoFocus value={otp} onChange={(e) => setOtp(e.target.value)} placeholder="6-digit code" required /></label>}
           {err && <div className="err" role="alert">{err}</div>}
           <Btn variant="primary" type="submit" busy={busy}>{needOtp ? 'Verify & enter' : 'Sign in to AURELIA'}</Btn>
-
-          {demo && (
-            <div style={{ borderTop: '1px solid var(--line)', paddingTop: 10 }}>
-              <div className="mute" style={{ fontSize: 11, marginBottom: 6 }}>DEMO MODE · password: <span className="mono">Aurelia!Demo2026</span></div>
-              <div className="row wrap gap4">
-                {(portal === 'patient' ? ['patient'] : STAFF_DEMO).map((d) => (
-                  <button type="button" key={d} className={`chip ${u === d ? 'on' : ''}`} onClick={() => { setU(d); setP('Aurelia!Demo2026'); setNeed(false); }}>{d}</button>
-                ))}
-              </div>
-            </div>
-          )}
         </form>
       )}
     </div>

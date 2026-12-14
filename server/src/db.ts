@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { config } from './config.ts';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -31,8 +31,11 @@ export function tx<T>(fn: () => T): T {
 }
 
 db.exec('CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, applied_at TEXT NOT NULL)');
-// Migration runner: applies db/migrations/*.sql in filename order, once each (dev: ../../db, bundled: ../db).
-const migDir = ['../../db/migrations', '../db/migrations'].map((r) => fileURLToPath(new URL(r, import.meta.url))).find((d) => existsSync(d));
+// Migration runner: applies db/migrations/*.sql in filename order, once each (dev: ../../db, bundled: ../db, vercel: cwd/db).
+const migDir = [
+  ...['../../db/migrations', '../db/migrations'].map((r) => fileURLToPath(new URL(r, import.meta.url))),
+  resolve(process.cwd(), 'db/migrations'),
+].find((d) => existsSync(d));
 if (!migDir) throw new Error('db/migrations directory not found');
 for (const f of readdirSync(migDir).filter((x) => x.endsWith('.sql')).sort()) {
   const v = f.replace(/\.sql$/, '');

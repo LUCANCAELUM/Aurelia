@@ -27,6 +27,10 @@ test('login rate limiting per IP', async () => {
   assert.equal(last, 429);
 });
 test('unauthenticated, CSRF and security headers', async () => {
+  const ping = await anon().call('GET', '/api/ping');
+  assert.equal(ping.status, 200);
+  assert.equal(ping.body.status, 'ok');
+  assert.equal(ping.body.demo, undefined, 'public ping must not advertise demo mode');
   assert.equal((await anon().call('GET', '/api/patients')).status, 401);
   const d = await login('doctor');
   assert.equal((await d.call('POST', '/api/tasks', { text: 'csrf check task' }, { 'x-csrf-token': 'wrong' })).status, 403);
@@ -299,6 +303,23 @@ test('queue movement tracker, facility login metadata, government compliance, an
   });
   // doctor does not have analytics:view -> 403, proving Bearer auth authenticated the doctor session without cookie!
   assert.equal(bearerRes.status, 403);
+
+  // Simulate hitting a different serverless instance (e.g. Vercel cold-start / ephemeral /tmp DB)
+  // where the `sessions` row does not exist yet: concurrent Patient 360 calls must re-hydrate cleanly instead of 401 logging out.
+  db.run('DELETE FROM sessions WHERE user_id=(SELECT id FROM users WHERE username=?)', 'doctor');
+  const [pView, pTl] = await Promise.all([
+    fetch(`http://127.0.0.1:${port}/api/patients/${demoPatient()}`, { headers: { authorization: `Bearer ${facLogin.body.sessionToken}` } }),
+    fetch(`http://127.0.0.1:${port}/api/patients/${demoPatient()}/timeline`, { headers: { authorization: `Bearer ${facLogin.body.sessionToken}` } }),
+  ]);
+  assert.equal(pView.status, 200, 'patient detail must re-hydrate v2 session across serverless instances');
+  assert.equal(pTl.status, 200, 'patient timeline must re-hydrate v2 session across serverless instances');
+  const meAfterCold = await fetch(`http://127.0.0.1:${port}/api/auth/me`, { headers: { authorization: `Bearer ${facLogin.body.sessionToken}` } });
+  const meAfterBody = await meAfterCold.json() as any;
+  assert.equal(meAfterBody.user.facility, 'AURELIA-WEST');
+  assert.equal(meAfterBody.user.branch, 'Outpatient Annex');
+  const tamperedTok = facLogin.body.sessionToken.slice(0, -4) + 'AAAA';
+  const tamperedRes = await fetch(`http://127.0.0.1:${port}/api/patients/${demoPatient()}`, { headers: { authorization: `Bearer ${tamperedTok}` } });
+  assert.equal(tamperedRes.status, 401, 'tampered v2 token must be rejected');
 
   const facStats = await s.call('GET', '/api/analytics/facilities?range=30');
   assert.equal(facStats.status, 200);

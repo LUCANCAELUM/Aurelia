@@ -1,10 +1,11 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 
 const e = process.env;
 const prod = e.NODE_ENV === 'production';
-const dbPath = e.DB_PATH || 'data/aurelia.db';
+const isVercel = Boolean(e.VERCEL || e.VERCEL_ENV || e.VERCEL_URL);
+const dbPath = e.DB_PATH || (isVercel ? '/tmp/aurelia.db' : 'data/aurelia.db');
 
 function loadKey(): Buffer {
   if (e.DATA_ENCRYPTION_KEY) {
@@ -26,17 +27,31 @@ function loadKey(): Buffer {
   }
 }
 
+const dataKey = loadKey();
+
+function loadSessionKey(): Buffer {
+  if (e.SESSION_SECRET) return createHash('sha256').update(e.SESSION_SECRET).digest();
+  if (e.DATA_ENCRYPTION_KEY) return createHash('sha256').update(dataKey).update('aurelia-session-v2').digest();
+  if (isVercel) {
+    const seed = [e.VERCEL_PROJECT_ID, e.VERCEL_GIT_COMMIT_SHA, e.VERCEL_URL, e.VERCEL_ENV].filter(Boolean).join('|') || 'aurelia-vercel-session';
+    return createHash('sha256').update(seed).update('aurelia-session-v2').digest();
+  }
+  return createHash('sha256').update(dataKey).update('aurelia-session-v2').digest();
+}
+
 export const config = {
   prod,
+  isVercel,
   host: e.HOST || '0.0.0.0',
   port: Number(e.PORT || 3000),
   dbPath,
-  dataKey: loadKey(),
+  dataKey,
+  sessionKey: loadSessionKey(),
   seedDemo: e.SEED_DEMO ? e.SEED_DEMO === 'true' : true,
   sessionIdleMs: Number(e.SESSION_IDLE_MINUTES || 20) * 60_000,
   sessionAbsMs: Number(e.SESSION_ABSOLUTE_HOURS || 8) * 3_600_000,
-  cookieSecure: e.COOKIE_SECURE === 'true',
-  trustProxy: e.TRUST_PROXY === 'true',
+  cookieSecure: e.COOKIE_SECURE === 'true' || isVercel,
+  trustProxy: e.TRUST_PROXY === 'true' || isVercel,
   scryptN: Number(e.SCRYPT_N || 65536),
   aiProvider: e.AI_PROVIDER || 'demo',
   aiUrl: e.AI_API_URL || '',

@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { mkdirSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { GET, POST, PATCH, DELETE, HttpError } from '../http.ts';
 import { all, get, run, insert, update, now, db } from '../db.ts';
 import { audit, verifyChain } from '../audit.ts';
@@ -68,8 +69,10 @@ GET('/api/security/retention', 'security:view', () => {
 POST('/api/security/retention/purge-sessions', 'security:admin', (c) => { const r = run('DELETE FROM sessions WHERE (revoked=1 OR expires_at<?) AND created_at<?', now(), new Date(Date.now() - 30 * 86400000).toISOString()); audit(c.actor(), 'retention.purge_sessions', 'session', null, 'ok', `n=${r.changes}`); return { purged: Number(r.changes) }; });
 POST('/api/security/backup', 'security:admin', async (c) => {
   if (config.dbPath === ':memory:') throw new HttpError(409, 'no_file_db');
-  const { backup } = await import('node:sqlite'); mkdirSync('data/backups', { recursive: true });
-  const dest = `data/backups/aurelia-${new Date().toISOString().replace(/[:.]/g, '-')}.db`; await backup(db, dest);
+  const { backup } = await import('node:sqlite');
+  const backupDir = join(dirname(config.dbPath), 'backups');
+  mkdirSync(backupDir, { recursive: true });
+  const dest = join(backupDir, `aurelia-${new Date().toISOString().replace(/[:.]/g, '-')}.db`); await backup(db, dest);
   audit(c.actor(), 'backup.create', 'database', null, 'ok'); return { file: dest, note: 'Copy off-host, encrypt, and test restores regularly. Contains PHI and the encrypted-field ciphertext — the DATA_ENCRYPTION_KEY must be backed up separately.' };
 });
 GET('/api/security/consents', 'security:view', () => ({ summary: all("SELECT type, SUM(granted) granted, COUNT(*) total FROM consents GROUP BY type"), recent: all("SELECT c.type, c.granted, c.updated_at, c.updated_by, p.mrn FROM consents c JOIN patients p ON p.id=c.patient_id ORDER BY c.updated_at DESC LIMIT 15") }));
